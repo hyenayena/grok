@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {test} from 'node:test';
+import {configToml, isInside, literal, sandboxToml, type PolicyInput} from '../src/policy.js';
+
+const dir = () => mkdtempSync(path.join(tmpdir(), 'grok-policy-'));
+
+const input = (root: string, extra: Partial<PolicyInput> = {}): PolicyInput => ({
+	writable: [],
+	readOnly: [],
+	deny: [],
+	askRead: [],
+	askWrite: [],
+	closedTmp: [],
+	...extra,
+});
+
+test('the sandbox lists only existing literal paths; a glob path falls back to its parent', () => {
+	const root = dir();
+	mkdirSync(path.join(root, 'proj'));
+	mkdirSync(path.join(root, 'secret'));
+	mkdirSync(path.join(root, 'zone', 'odd[1]'), {recursive: true});
+	writeFileSync(path.join(root, 'proj', '.yenarules'), '');
+	const toml = sandboxToml(
+		input(root, {
+			writable: [path.join(root, 'proj'), path.join(root, 'gone')],
+			readOnly: [path.join(root, 'proj', '.yenarules')],
+			deny: [path.join(root, 'secret'), path.join(root, 'zone', 'odd[1]', 'x'), 'relative/path'],
+		}),
+	);
+	assert.match(toml, /\[profiles\.yena\]\nextends = "read-only"/);
+	assert.ok(toml.includes(`read_write = [${JSON.stringify(path.join(root, 'proj'))}]`));
+	assert.ok(toml.includes(`read_only = [${JSON.stringify(path.join(root, 'proj', '.yenarules'))}]`));
+	assert.ok(toml.includes(JSON.stringify(path.join(root, 'secret'))));
+	assert.ok(toml.includes(JSON.stringify(path.join(root, 'zone'))), 'the glob path is covered by its parent');
+	assert.ok(!toml.includes('gone') && !toml.includes('relative'));
+});
+
+test('a writable folder inside a denied one is dropped; a read-only chat writes nothing', () => {
+	const root = dir();
+	mkdirSync(path.join(root, 'a', 'b'), {recursive: true});
+	const both = input(root, {writable: [path.join(root, 'a', 'b')], deny: [path.join(root, 'a')]});
+	assert.match(sandboxToml(both), /read_write = \[\]/);
+	mkdirSync(path.join(root, 'w'));
+	assert.match(sandboxToml(input(root, {writable: [path.join(root, 'w')], readOnlyChat: true})), /read_write = \[\]/);
+});
+
+test('the config names the profile, a core environment and the permission rules', () => {
+	const toml = configToml(input('/', {deny: ['/data/account/vault'], readOnly: ['/w/.yenarules'], askRead: ['/w/notes'], askWrite: ['/w/x (1)']}));
+	assert.match(toml, /\[sandbox\]\nprofile = "yena"/);
+	assert.match(toml, /\[shell_environment_policy\]\ninherit = "core"/);
+	assert.match(toml, /hooks = false/);
+	assert.ok(toml.includes('"Read(/data/account/vault)", "Read(/data/account/vault/**)"'));
+	assert.ok(toml.includes('"Edit(/w/.yenarules)"'));
+	assert.ok(toml.includes('ask = ["Read(/w/notes)", "Read(/w/notes/**)"]'), 'a path with parentheses is left to the sandbox');
+});
+
+test('literal and isInside', () => {
+	assert.equal(literal('/'), undefined);
+	assert.equal(literal('/nope/nowhere'), undefined);
+	assert.equal(literal('/tmp/../tmp'), '/tmp');
+	assert.equal(isInside('/w/p/a.ts', ['/w/p']), true);
+	assert.equal(isInside('/w/pp/a.ts', ['/w/p']), false);
+	assert.equal(isInside('/w/p/../q/a.ts', ['/w/p']), false);
+});

@@ -1,0 +1,46 @@
+#!/bin/sh
+# Installs or updates the official Grok Build CLI (xAI's own binary, unmodified) into .runtime/.
+# GROK_VERSION pins a version (X.Y.Z); without it the latest stable one is taken.
+set -eu
+
+MODULE_DIR=$(cd "$(dirname "$0")/.." && pwd)
+RUNTIME="$MODULE_DIR/.runtime"
+BASE_URL="https://x.ai/cli"
+
+case "$(uname -s)" in
+	Linux) os=linux ;;
+	Darwin) os=macos ;;
+	*) echo "Grok Build: unsupported system $(uname -s)" >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+	x86_64|amd64) arch=x86_64 ;;
+	arm64|aarch64) arch=aarch64 ;;
+	*) echo "Grok Build: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+
+version="${GROK_VERSION:-}"
+if [ -z "$version" ]; then
+	version=$(curl -fsSL "$BASE_URL/stable" | head -n1 | tr -d '[:space:]')
+fi
+case "$version" in
+	*[!0-9A-Za-z.-]*|'') echo "Grok Build: invalid version \"$version\"" >&2; exit 1 ;;
+esac
+if [ -x "$RUNTIME/grok" ] && [ "$(cat "$RUNTIME/version" 2>/dev/null)" = "$version" ]; then
+	echo "Grok Build $version is installed"
+	exit 0
+fi
+
+mkdir -p "$RUNTIME"
+tmp="$RUNTIME/grok.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+echo "Downloading Grok Build $version…"
+curl -fsSL -o "$tmp" "$BASE_URL/grok-$version-$os-$arch"
+chmod 755 "$tmp"
+if ! "$tmp" --version </dev/null >/dev/null 2>&1; then
+	# The Linux builds need glibc 2.28+; an Alpine image without gcompat cannot run them.
+	echo "Grok Build $version was downloaded but does not run here (on Alpine it needs glibc: apk add gcompat)" >&2
+	exit 1
+fi
+mv "$tmp" "$RUNTIME/grok"
+printf '%s\n' "$version" > "$RUNTIME/version"
+"$RUNTIME/grok" --version
