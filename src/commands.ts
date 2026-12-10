@@ -17,11 +17,13 @@ export function createGrokCommand(deps: CommandDeps): Command {
 	// Grok's own sign-in, in the terminal: a device code, since the container has no browser.
 	const runGrok = async (args: string[], ctx: CommandContext, what: string): Promise<boolean> => {
 		if (!isInstalled(paths)) throw new Error(NOT_INSTALLED);
-		if (!ctx.suspend) throw new Error(`"grok ${what}" needs an interface that can hand over the terminal`);
+		if (!ctx.suspend && !ctx.terminal) throw new Error(`"grok ${what}" needs an interface that can hand over the terminal`);
 		if (busy()) throw new Error('A Grok chat or ask is open; close it first');
 		ensurePrivateDir(paths.home);
 		ensurePrivateDir(paths.grokHome);
 		const env = buildEnv(deps.env, paths.home, paths.grokHome);
+		// The yena app: Grok runs in a terminal on the server that the app shows.
+		if (!ctx.suspend) return (await ctx.terminal!({command: paths.binary, args, cwd: paths.home, env})).code === 0;
 		return ctx.suspend(() => {
 			const r = spawnSync(paths.binary, args, {cwd: paths.home, env, stdio: 'inherit'});
 			return r.status === 0;
