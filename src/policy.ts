@@ -16,9 +16,9 @@ export type PolicyInput = {
 	deny: string[];
 	askRead: string[];
 	askWrite: string[];
-	// Whole folders closed to grok: other chats' private run folders in /tmp.
-	closedTmp: string[];
 	readOnlyChat?: boolean;
+	// No rules module: every tool is refused.
+	toolsOff?: boolean;
 };
 
 const GLOB = /[*?[\]]/;
@@ -48,7 +48,7 @@ const toml = (s: string): string => JSON.stringify(s);
 const list = (items: string[]): string => `[${items.map(toml).join(', ')}]`;
 
 export function sandboxToml(input: PolicyInput): string {
-	const deny = uniq([...input.deny, ...input.closedTmp].map(literal));
+	const deny = uniq(input.deny.map(literal));
 	const readOnly = uniq(input.readOnly.map(literal));
 	const writable = input.readOnlyChat ? [] : uniq(input.writable.map(literal)).filter(p => !deny.some(d => p === d || p.startsWith(`${d}/`)));
 	return [
@@ -67,9 +67,14 @@ const ruleSafe = (p: string): boolean => path.isAbsolute(p) && !/[()\n\0]/.test(
 const rulesFor = (tool: string, paths: string[]): string[] =>
 	uniq(paths.filter(ruleSafe).map(p => path.normalize(p))).flatMap(p => [`${tool}(${p})`, `${tool}(${p}/**)`]);
 
+// A bare `*` rule matches every tool, the read-only ones included (deny wins over grok's own auto-approvals).
+export const ALL_TOOLS = '*';
+
 export function configToml(input: PolicyInput): string {
-	const deny = [...rulesFor('Read', input.deny), ...rulesFor('Edit', input.deny), ...rulesFor('Edit', input.readOnly)];
-	const ask = [...rulesFor('Read', input.askRead), ...rulesFor('Edit', input.askWrite)];
+	const deny = input.toolsOff
+		? [ALL_TOOLS]
+		: [...rulesFor('Read', input.deny), ...rulesFor('Edit', input.deny), ...rulesFor('Edit', input.readOnly)];
+	const ask = input.toolsOff ? [] : [...rulesFor('Read', input.askRead), ...rulesFor('Edit', input.askWrite)];
 	return [
 		'# Written by yena before every start of grok; changes here are lost.',
 		'[sandbox]',

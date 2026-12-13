@@ -1,15 +1,13 @@
 import {spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, chmodSync, lstatSync} from 'node:fs';
-import {homedir, tmpdir} from 'node:os';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import type {Logger} from '../../../src/api.js';
-import {loadAccountDenied} from './deps/account.js';
-import {loadClaudeDenied} from './deps/claude.js';
 import {hubDirFor} from './deps/md.js';
 import {loadProjectAccess, type ProjectAccessReader} from './deps/project.js';
-import {INDEX_MAX_AGE_MS, rulesIndex, rulesLists} from './deps/rules.js';
+import type {RulesPolicy} from './deps/rules.js';
 import {configToml, isInside, sandboxToml, type PolicyInput} from './policy.js';
 import type {AgentProcess} from './session.js';
 
@@ -54,9 +52,6 @@ export const ensurePrivateDir = (dir: string): void => {
 
 const uid = (): string => (typeof process.getuid === 'function' ? String(process.getuid()) : 'user');
 
-// Other chats' private run folders (/tmp is writable in grok's read-only profile).
-const closedTmp = (): string[] => [`yena-claude-${uid()}`, `yena-serve-${uid()}`].map(n => path.join(tmpdir(), n));
-
 export const tmpRoot = (): string => path.join(tmpdir(), `yena-grok-${uid()}`);
 
 // A one-run home for an API key: grok writes the key into its auth.json, which must not outlive the run or meet the login.
@@ -85,49 +80,39 @@ export type PolicyEnv = {
 	paths: Paths;
 	log: Logger;
 	projects?: ProjectAccessReader;
+	// The rules module; without it the chat gets no tools.
+	rules?: RulesPolicy;
 };
 
 export async function withProjects(paths: Paths): Promise<ProjectAccessReader | undefined> {
 	return loadProjectAccess(paths.dataDir, paths.hubDir);
 }
 
-export async function gatherPolicy(env: PolicyEnv, opts: {readOnly?: boolean} = {}): Promise<PolicyInput & {writableRoots: string[]}> {
-	const {paths, log, projects} = env;
-	const access = await projects?.read();
-	const writable = access?.writable ?? [];
-	const index = rulesIndex(paths.dataDir, {root: paths.projectDir});
-	const rules = await rulesLists(
-		{
-			roots: [paths.projectDir, paths.hubDir],
-			...(projects && {projects: () => projects.read()}),
-			...(projects?.rulesFile && {rulesFile: (name: string) => projects.rulesFile?.(name)}),
-			index,
-			modules: async () => (await index.layout())?.modules ?? [],
-		},
-		{maxAgeMs: INDEX_MAX_AGE_MS},
-	);
-	if (rules.truncated) log.warn('rules expansion truncated');
-	const accountDenied = (await loadAccountDenied(paths.dataDir)) ?? [];
-	const claudeDenied = (await loadClaudeDenied(paths.dataDir)) ?? [];
-	const deny = [
-		...accountDenied,
-		...claudeDenied,
-		...rules.denyRead,
-		path.join(paths.projectDir, '.yena'),
-		path.join(homedir(), '.ssh'),
-		paths.stateFile,
-	];
+// What the chat may touch, as the rules module decides it; grok only writes it into its config and sandbox profile.
+export async function gatherPolicy(env: PolicyEnv, opts: {readOnly?: boolean} = {}): Promise<PolicyInput> {
+	const {paths, log, projects, rules} = env;
+	if (!rules) return TOOLS_OFF_INPUT;
+	const policy = await rules.resolvePolicy({
+		provider: 'grok',
+		dataDir: paths.dataDir,
+		projectDir: paths.projectDir,
+		...(projects && {projects}),
+		ownDenied: [paths.stateFile],
+		...(opts.readOnly && {readOnly: true}),
+	});
+	if (policy.truncated) log.warn('rules expansion truncated');
 	return {
-		writable,
-		writableRoots: writable,
-		readOnly: [...rules.denyWrite, ...rules.rulesFiles],
-		deny,
-		askRead: rules.askRead,
-		askWrite: rules.askWrite,
-		closedTmp: closedTmp(),
-		...(opts.readOnly && {readOnlyChat: true}),
+		writable: policy.writable,
+		readOnly: policy.readOnly,
+		deny: policy.deny,
+		askRead: policy.askRead,
+		askWrite: policy.askWrite,
+		...(policy.readOnlyChat && {readOnlyChat: true}),
 	};
 }
+
+// No rules module: no tool runs, so nothing is listed.
+export const TOOLS_OFF_INPUT: PolicyInput = {writable: [], readOnly: [], deny: [], askRead: [], askWrite: [], readOnlyChat: true, toolsOff: true};
 
 const writePrivate = (file: string, text: string): void => {
 	writeFileSync(file, text, {mode: 0o600});

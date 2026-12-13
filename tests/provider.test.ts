@@ -11,7 +11,7 @@ import {FakeAgent, noopLog} from './helpers.js';
 
 const KEY = 'xai-' + 'K3y'.repeat(10);
 
-const setup = (opts: {login?: boolean; key?: boolean} = {}) => {
+const setup = (opts: {login?: boolean; key?: boolean; noRules?: boolean; onPrompt?: (agent: FakeAgent) => void} = {}) => {
 	const root = mkdtempSync(path.join(tmpdir(), 'grok-provider-'));
 	const moduleDir = path.join(root, 'modules', 'grok');
 	mkdirSync(path.join(moduleDir, '.runtime'), {recursive: true});
@@ -44,10 +44,12 @@ const setup = (opts: {login?: boolean; key?: boolean} = {}) => {
 			log: noopLog,
 			credentials,
 			env: {PATH: '/bin', ANTHROPIC_API_KEY: 'sk-ant-secret'},
+			...(opts.noRules && {rules: async () => undefined}),
 			spawn: spec => {
 				spawns.push({env: spec.env, ...(spec.model && {model: spec.model})});
 				const agent = new FakeAgent();
 				agent.handlers['session/prompt'] = (_p, msg) => {
+					opts.onPrompt?.(agent);
 					agent.update({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: `answer to ${_p.prompt.at(-1).text}`}});
 					setTimeout(() => agent.reply(msg.id!, {stopReason: 'end_turn'}), 2);
 					return undefined;
@@ -115,6 +117,37 @@ test('without a key an unattended run is refused; without a login the user chat 
 
 	const nothing = setup({});
 	await assert.rejects(nothing.provider.open({origin: 'user', fresh: true}, io), /not signed in/);
+});
+
+test('without the rules module the chat only talks: every tool refused and it says so', async () => {
+	const notices: string[] = [];
+	let permission: unknown;
+	const {provider, paths} = setup({
+		login: true,
+		noRules: true,
+		onPrompt: agent =>
+			void agent
+				.ask('session/request_permission', {
+					sessionId: 'sess-1',
+					toolCall: {toolCallId: 'r', title: 'read', kind: 'read'},
+					options: [
+						{optionId: 'y', name: 'Allow', kind: 'allow_once'},
+						{optionId: 'n', name: 'Reject', kind: 'reject_once'},
+					],
+				})
+				.then(r => (permission = r.result)),
+	});
+	const opened = await provider.open({origin: 'user', fresh: true}, {print: () => undefined, notice: t => void notices.push(t), wait: async () => true});
+	assert.ok(opened);
+	assert.match(notices[0]!, /rules module is not installed/);
+	const config = readFileSync(path.join(paths.grokHome, 'config.toml'), 'utf8');
+	assert.match(config, /\[permission\]\ndeny = \["\*"\]\nask = \[\]/);
+	assert.match(readFileSync(path.join(paths.grokHome, 'sandbox.toml'), 'utf8'), /read_write = \[\]/);
+	opened.session.send('hi');
+	while (permission === undefined) await new Promise(r => setTimeout(r, 2));
+	assert.deepEqual(permission, {outcome: {outcome: 'selected', optionId: 'n'}});
+	opened.close();
+	await opened.flush();
 });
 
 test('ask: a read-only one-shot that prints the answer and records it', async () => {

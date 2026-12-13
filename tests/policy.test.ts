@@ -13,7 +13,6 @@ const input = (root: string, extra: Partial<PolicyInput> = {}): PolicyInput => (
 	deny: [],
 	askRead: [],
 	askWrite: [],
-	closedTmp: [],
 	...extra,
 });
 

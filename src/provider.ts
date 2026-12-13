@@ -27,6 +27,7 @@ import {
 	type Paths,
 } from './runtime.js';
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
+import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
 import {isModelId, Store} from './store.js';
 
 export type ProviderDeps = {
@@ -37,6 +38,8 @@ export type ProviderDeps = {
 	env: NodeJS.ProcessEnv;
 	// Tests replace grok.
 	spawn?: (spec: {binary: string; cwd: string; env: NodeJS.ProcessEnv; model?: string}) => AgentProcess;
+	// Tests replace the rules module (undefined: not installed).
+	rules?: () => Promise<RulesPolicy | undefined>;
 	askTimeoutMs?: number;
 };
 
@@ -78,8 +81,13 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		return {auth: 'xai.api_key', account: key.account, home: home.home, grokHome: home.grokHome, apiKey: key.value, cleanup: home.remove};
 	};
 
-	const makeSession = async (prep: Prepared, opts: {resume?: string; model?: string; mode?: OpenRequest['mode']; readOnly?: boolean; record: boolean}) => {
-		const policy = await gatherPolicy({paths, log, projects: await withProjects(paths)}, {...(opts.readOnly && {readOnly: true})});
+	const makeSession = async (prep: Prepared, opts: {resume?: string; model?: string; mode?: OpenRequest['mode']; readOnly?: boolean; record: boolean; notice: (text: string) => void}) => {
+		const rules = await (deps.rules ?? loadRulesPolicy)();
+		if (!rules) {
+			log.warn('rules module missing: tools off');
+			opts.notice(NO_RULES_NOTICE);
+		}
+		const policy = await gatherPolicy({paths, log, projects: await withProjects(paths), ...(rules && {rules})}, {...(opts.readOnly && {readOnly: true})});
 		writeGrokConfig(prep.grokHome, policy);
 		const env = buildEnv(deps.env, prep.home, prep.grokHome, prep.apiKey);
 		const spawn = deps.spawn ?? spawnAgent;
@@ -92,8 +100,8 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			...(opts.mode && {mode: opts.mode}),
 			redact,
 			log,
-			editable: editableIn(policy.writableRoots),
-			...(opts.readOnly && {denyAll: true}),
+			editable: editableIn(policy.readOnlyChat ? [] : policy.writable),
+			...((opts.readOnly || policy.toolsOff) && {denyAll: true}),
 			hooks: {
 				session: (id, model) => {
 					if (!record) return;
@@ -110,7 +118,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		const prep = await prepare(keyOnly);
 		const state = store.read();
 		const resume = fresh || prep.auth !== 'cached_token' ? undefined : state.lastSessionId;
-		const session = await makeSession(prep, {...(resume && {resume}), ...(state.chatModel && {model: state.chatModel}), readOnly: true, record: prep.auth === 'cached_token'});
+		const session = await makeSession(prep, {...(resume && {resume}), ...(state.chatModel && {model: state.chatModel}), readOnly: true, record: prep.auth === 'cached_token', notice: io.print});
 		const controller = new AbortController();
 		hub.asking = controller;
 		const timer = setTimeout(() => controller.abort(), deps.askTimeoutMs ?? ASK_TIMEOUT_MS);
@@ -165,7 +173,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			return req.model ?? state.chatModel ?? (req.fresh ? undefined : state.lastModel);
 		},
 
-		open: async (req: OpenRequest, _io: OpenEnv): Promise<OpenedChat | undefined> => {
+		open: async (req: OpenRequest, io: OpenEnv): Promise<OpenedChat | undefined> => {
 			if (hub.asking) throw new Error('An ask is already running');
 			if (hub.open && hub.open.session.state !== 'closed') throw new Error('A chat is already open');
 			if (req.profile) throw new Error('Grok does not run module chats yet');
@@ -182,7 +190,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			const model = req.model ?? state.chatModel;
 			let session: GrokChatSession;
 			try {
-				session = await makeSession(prep, {...(resume && {resume}), ...(model && {model}), ...(req.mode && {mode: req.mode}), record: viaLogin});
+				session = await makeSession(prep, {...(resume && {resume}), ...(model && {model}), ...(req.mode && {mode: req.mode}), record: viaLogin, notice: io.notice});
 				await session.start();
 			} catch (err) {
 				prep.cleanup();

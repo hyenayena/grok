@@ -2,7 +2,7 @@
 
 Grok Build integration for yena: the chat provider `grok` (label `Grok Build`). It drives xAI's official, unmodified `grok` CLI over the Agent Client Protocol (`grok agent stdio`, JSON-RPC on stdin and stdout), the way xAI documents it for "integration into other apps". It never calls the xAI API itself and never reads grok's login tokens.
 
-It is a yena plugin (`runtime: "node"`, `entry: src/index.ts`, `install: bin/install`, version 0.1.0). It depends on chat `^0.7.39` (the contract and `registerChatProvider`), md and rules; account (`^0.9.3`, the `xai-key` kind), claude (`^0.47.1`, its `deniedPathsFor`) and project are optional and loaded at runtime. It loads no UI: the views are chat's.
+It is a yena plugin (`runtime: "node"`, `entry: src/index.ts`, `install: bin/install`, version 0.1.0). It depends on chat `^0.7.39` (the contract and `registerChatProvider`) and md; rules (`^0.2.0`, what the chat may touch), account (`^0.9.3`, the `xai-key` kind) and project are optional and loaded at runtime. Without rules the chat only talks: `[permission] deny = ["*"]` refuses every tool (read-only ones included), nothing is writable, and the chat says so. `src/public.ts` gives `deniedPathsFor` (grok's home with its login), which the rules module closes to every other chat. It loads no UI: the views are chat's.
 
 ## Use
 
@@ -23,7 +23,7 @@ The key is redacted from logs and from everything shown (`[xai key]`).
 
 Before every start the provider writes into grok's home:
 
-- `sandbox.toml`, the custom profile `yena`, which extends `read-only`. It can write only the isolated projects with their docs and stages, plus grok's home and `/tmp`. Rules files and deny-write paths are `read_only`. `deny` (kernel-enforced, grok refuses to start when it cannot apply it) lists the account module's secrets, claude's data folder, the `.yenarules` deny-read paths, `<checkout>/.yena`, `~/.ssh`, this module's `state.json`, and claude's and the service's private run folders in `/tmp`. Only existing, literal paths go in; a path with glob characters is covered by its nearest clean parent.
+- `sandbox.toml`, the custom profile `yena`, which extends `read-only`. It can write only the isolated projects with their docs and stages, plus grok's home and `/tmp`. Rules files and deny-write paths are `read_only`. `deny` (kernel-enforced, grok refuses to start when it cannot apply it) lists the rules module's `resolvePolicy` denies: its shared denies (other modules' secrets, `<checkout>/.yena`, `~/.ssh`, the other chats' private run folders in `/tmp`), the `.yenarules` deny-read paths and this module's `state.json`. Only existing, literal paths go in; a path with glob characters is covered by its nearest clean parent.
 - `config.toml`:
   - `[sandbox] profile = "yena"`;
   - `[shell_environment_policy] inherit = "core"` (commands get no keys or tokens from the environment);
@@ -66,7 +66,7 @@ Chats are one at a time, local only (no background runner, no hosted chat, no mo
 
 ## Development
 
-`./yena dev check grok`. The tests drive a fake `grok agent stdio` (`tests/helpers.ts`); nothing in them runs the real CLI.
+`./yena dev check grok`. The tests drive a fake `grok agent stdio` (`tests/helpers.ts`) and check the config against the rules module's conformance kit (`tests/conformance.test.ts`); nothing in them runs the real CLI.
 
 ## Terms
 
