@@ -53,6 +53,8 @@ export function createGrokCommand(deps: CommandDeps): Command {
 	return {
 		name: 'grok',
 		description: 'Grok Build: sign-in, model and status (chats open with chat new --provider grok)',
+		usage: 'grok <subcommand>',
+		args: [{name: 'subcommand', description: 'One of the subcommands below'}],
 		agent: 'safe',
 		subcommands: [
 			{name: 'status', usage: 'grok status', description: 'Show the install, sign-in, key and model', agent: 'safe'},
@@ -60,7 +62,7 @@ export function createGrokCommand(deps: CommandDeps): Command {
 			{name: 'logout', usage: 'grok logout', description: "Sign out of Grok (stored API keys stay)", agent: 'confirm'},
 			{
 				name: 'model',
-				usage: 'grok model [<model> | default]',
+				usage: 'grok model [model]',
 				description: 'Show or set the model of new chats',
 				agent: 'confirm',
 				args: [{name: 'model', description: 'A Grok model id (grok models lists them), or default', optional: true}],

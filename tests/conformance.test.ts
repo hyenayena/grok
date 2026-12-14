@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {after, test} from 'node:test';
-import {checkConformance, conformanceFixture, type PathPolicy, type PolicyRequest, type Verdict} from '../../rules/src/public.js';
 import {configToml, literal, sandboxToml} from '../src/policy.js';
 import {gatherPolicy, resolvePaths} from '../src/runtime.js';
-import {loadRulesPolicy} from '../src/deps/rules.js';
+import {loadRulesKit, loadRulesPolicy, type PathPolicy, type PolicyRequest, type Verdict} from '../src/deps/rules.js';
 import {noopLog} from './helpers.js';
 
+const {checkConformance, conformanceFixture} = await loadRulesKit();
 const fx = conformanceFixture('grok');
 after(fx.remove);
 
