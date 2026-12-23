@@ -136,4 +136,21 @@ export const isInside = (p: string, dirs: readonly string[]): boolean => {
 	return dirs.some(d => n === d || n.startsWith(d.endsWith('/') ? d : `${d}/`));
 };
 
+const cleanParent = (p: string): string => {
+	let q = path.normalize(p);
+	while (GLOB.test(q) && q !== '/') q = path.dirname(q);
+	return q;
+};
+
+// Whether a rules file keeps this action for the user, so that auto mode has no say. A command or another tool is
+// matched by its text, by the last part of the path too: one question too many is better than one too few.
+export const userDecides = (input: Pick<PolicyInput, 'askRead' | 'askWrite'>, cwd: string) => (r: {toolName: string; path?: string; input: Record<string, unknown>}): boolean => {
+	const asked = [...input.askRead, ...input.askWrite].map(cleanParent);
+	if (asked.length === 0) return false;
+	if (r.path !== undefined && isInside(path.resolve(cwd, r.path), asked)) return true;
+	if (r.toolName === 'Edit' || r.toolName === 'Write') return false;
+	const text = JSON.stringify(r.input);
+	return asked.some(p => p === '/' || text.includes(path.basename(p)));
+};
+
 export const presentDirs = (dirs: readonly string[]): string[] => dirs.filter(d => existsSync(d));

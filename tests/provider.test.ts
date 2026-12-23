@@ -7,10 +7,10 @@ import {test} from 'node:test';
 import type {CredentialAccount, Credentials} from '../../../src/api.js';
 import {createGrokProvider, createHub, MAX_OPEN, MAX_WORKING} from '../src/provider.js';
 import {keyHome, resolvePaths, sandboxEvent, sandboxProblem, type SpawnSpec} from '../src/runtime.js';
-import type {OpenedChat} from '../src/deps/chat.js';
+import type {ChatProfile, OpenedChat, UiEvent} from '../src/deps/chat.js';
 import {Store} from '../src/store.js';
 import {createGrokCommand} from '../src/commands.js';
-import {FakeAgent, fakeBridge, noopLog, tick} from './helpers.js';
+import {FakeAgent, fakeBridge, mcp, noopLog, tick} from './helpers.js';
 
 const KEY = 'xai-' + 'K3y'.repeat(10);
 
@@ -383,4 +383,80 @@ test('the check of the sandbox gives its result when grok left a closed folder',
 	writeFileSync(bin, '#!/bin/sh\nmkdir "$GROK_HOME/sandbox-blocked-dir.7"\necho \'{"enforced":true}\' > "$GROK_HOME/sandbox-events.jsonl"\nchmod 000 "$GROK_HOME/sandbox-blocked-dir.7"\n');
 	chmodSync(bin, 0o755);
 	assert.equal(await sandboxProblem(bin, {PATH: process.env['PATH']}, {writable: [], readOnly: [], deny: [], askRead: [], askWrite: []}), undefined);
+});
+
+// A module's profile, as `clan` gives it.
+const clan: ChatProfile = {
+	id: 'clan',
+	owner: 'clan',
+	appendSystemPrompt: 'You are the moderator',
+	mainTools: ['Agent', 'SendMessage'],
+	agents: {skeptic: {label: 'Skeptic', description: 'doubts', prompt: 'You doubt everything', tone: 'blue'}},
+};
+
+test('a module chat: the moderator has the prompt of the profile and only its agents, each a grok with no tools', async () => {
+	const {provider, paths, agents, spawns, store} = setup({login: true});
+	const opened = (await provider.open({origin: 'user', fresh: true, profile: clan}, {...io, commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))}))!;
+	const made = agents[0]!.received.find(m => m.method === 'session/new')!.params;
+	assert.equal(made.cwd, paths.tableDir);
+	assert.equal(made._meta.agentProfile.promptMode, 'full');
+	assert.match(made._meta.agentProfile.promptBody, /^You are the moderator/);
+	assert.deepEqual(made._meta.agentProfile.tools, ['search_tool', 'use_tool']);
+	assert.equal(made._meta.agentProfile.disallowedTools, undefined);
+	assert.deepEqual(made.mcpServers.map((s: {name: string}) => s.name), ['yenatable'], 'not the console of yena');
+	assert.equal(store.read().lastSessionId, undefined, '`chat continue` does not open a module chat');
+
+	const events: UiEvent[] = [];
+	opened.session.subscribe(e => e.type === 'ui' && events.push(e.event));
+	agents[0]!.handlers['session/prompt'] = (_p, msg) => {
+		void mcp(made.mcpServers[0], 'tools/call', {name: 'Agent', arguments: {subagent_type: 'skeptic', prompt: 'is it so?'}}).then(r => {
+			agents[0]!.update({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: `it said ${r.result.content[0].text}`}});
+			agents[0]!.reply(msg.id!, {stopReason: 'end_turn'});
+		});
+		return undefined;
+	};
+	opened.session.send('hello');
+	while (!events.some(e => e.kind === 'result')) await tick(2);
+	const voice = agents[1]!.received.find(m => m.method === 'session/new')!.params;
+	assert.equal(voice.cwd, paths.asideDir);
+	assert.deepEqual(voice.mcpServers, []);
+	assert.equal(voice._meta.agentProfile.promptBody, 'You doubt everything');
+	assert.deepEqual(voice._meta.agentProfile.disallowedTools, voice._meta.agentProfile.tools, 'all it is given is taken back');
+	assert.equal(spawns[1]!.env['GROK_SANDBOX'], 'yena-ask');
+	assert.ok(events.some(e => e.kind === 'text' && e.text === 'it said answer to is it so?'));
+	assert.deepEqual(events.filter(e => e.kind === 'tool-use').map(e => e.kind === 'tool-use' && e.name), ['Agent']);
+	opened.session.setMode('auto');
+	assert.equal(opened.session.mode, 'default');
+	opened.close();
+	await opened.flush();
+	assert.ok(agents[1]!.killed.length > 0, 'the agents stop with the chat');
+	await assert.rejects(provider.open({origin: 'user', fresh: true, profile: {...clan, mainTools: ['Bash']}}, io), /not Bash/);
+});
+
+test('auto mode asks a second grok that has no tools', async () => {
+	const {provider, paths, agents} = setup({login: true});
+	const opened = (await provider.open({origin: 'user', fresh: true, mode: 'auto'}, io))!;
+	assert.equal(opened.session.mode, 'auto');
+	let outcome: unknown;
+	agents[0]!.handlers['session/prompt'] = (_p, msg) => {
+		void agents[0]!
+			.ask('session/request_permission', {sessionId: 'sess-1', toolCall: {toolCallId: 'r', title: 'ls', kind: 'execute', rawInput: {command: 'ls'}}, options: [{optionId: 'y', name: 'Allow', kind: 'allow_once'}, {optionId: 'n', name: 'Reject', kind: 'reject_once'}]})
+			.then(r => {
+				outcome = r.result.outcome;
+				agents[0]!.reply(msg.id!, {stopReason: 'end_turn'});
+			});
+		return undefined;
+	};
+	opened.session.send('list');
+	// The stand-in answers with something that is no verdict, so the user is asked.
+	while (opened.session.pendingPermissions.length === 0) await tick(2);
+	const judge = agents[1]!.received.find(m => m.method === 'session/new')!.params;
+	assert.equal(judge.cwd, paths.asideDir);
+	assert.deepEqual(judge._meta.agentProfile.disallowedTools, judge._meta.agentProfile.tools);
+	assert.match(judge._meta.agentProfile.promptBody, /safety check/);
+	opened.session.answerPermission(opened.session.pendingPermissions[0]!.id, {kind: 'allow'});
+	while (outcome === undefined) await tick(2);
+	assert.deepEqual(outcome, {outcome: 'selected', optionId: 'y'});
+	opened.close();
+	await opened.flush();
 });

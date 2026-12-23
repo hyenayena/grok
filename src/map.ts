@@ -72,13 +72,16 @@ export function diffOf(call: ToolCall): Diff | undefined {
 
 export type Canonical = {name: string; input: Record<string, unknown>};
 
-// The tool of yena's console this call runs: grok calls every MCP tool through use_tool, as <server>__<tool>.
-export function consoleToolOf(call: ToolCall, server: string | undefined): ConsoleTool | undefined {
+// The tool of yena's own server this call runs: grok calls every MCP tool through use_tool, as <server>__<tool>.
+export function serverToolOf(call: ToolCall, server: string | undefined): string | undefined {
 	if (server === undefined || !isRecord(call.rawInput)) return undefined;
 	const name = str(call.rawInput['tool_name']) ?? '';
-	if (!name.startsWith(`${server}__`)) return undefined;
-	const tool = name.slice(server.length + 2);
-	return isConsoleTool(tool) ? tool : undefined;
+	return name.startsWith(`${server}__`) ? name.slice(server.length + 2) : undefined;
+}
+
+export function consoleToolOf(call: ToolCall, server: string | undefined): ConsoleTool | undefined {
+	const tool = serverToolOf(call, server);
+	return tool !== undefined && isConsoleTool(tool) ? tool : undefined;
 }
 
 // The chat draws Claude Code's tool names (file cards for Edit and Write, folded reads, the command box), so grok's

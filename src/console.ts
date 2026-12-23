@@ -42,6 +42,9 @@ export const commandKey = (req: Pick<CommandConfirmRequest, 'command' | 'subcomm
 const ASK_EVERY_TIME = new Set(['claude tier', 'chat start', 'chat send', 'export']);
 export const neverAlways = (key: string): boolean => key === 'claude auth' || key.startsWith('claude auth ') || ASK_EVERY_TIME.has(key);
 
+// A tool as tools/list names it.
+export type ToolSpec = {name: string; description: string; inputSchema: unknown; annotations?: Record<string, unknown>};
+
 export type ToolResult = {content: {type: 'text'; text: string}[]; isError?: boolean};
 type Args = Record<string, unknown>;
 
@@ -155,7 +158,7 @@ export function createConsoleTools(deps: ConsoleToolsDeps): ConsoleTools {
 
 // --- the MCP server
 
-const toolList = () =>
+export const consoleToolSpecs = (): ToolSpec[] =>
 	CONSOLE_TOOLS.map(name => ({
 		...COMMAND_TOOLS[name],
 		annotations: name === 'run_command' ? {destructiveHint: true} : {readOnlyHint: true},
@@ -193,7 +196,8 @@ const readBody = async (req: IncomingMessage): Promise<string> => {
 
 export async function startConsoleServer(opts: {
 	name: string;
-	call: (name: ConsoleTool, args: Args, signal: AbortSignal) => Promise<ToolResult>;
+	tools: ToolSpec[];
+	call: (name: string, args: Args, signal: AbortSignal) => Promise<ToolResult>;
 	log: Logger;
 	keepaliveMs?: number;
 }): Promise<ConsoleServer> {
@@ -212,7 +216,7 @@ export async function startConsoleServer(opts: {
 	// Answered as an event stream, with a comment every few seconds: a command can wait on the user for minutes.
 	const callTool = async (id: string | number, params: unknown, res: ServerResponse): Promise<void> => {
 		const name = isRecord(params) && typeof params['name'] === 'string' ? params['name'] : '';
-		if (!isConsoleTool(name)) {
+		if (!opts.tools.some(t => t.name === name)) {
 			json(res, 200, {jsonrpc: '2.0', id, error: {code: -32602, message: 'Unknown tool'}});
 			return;
 		}
@@ -266,7 +270,7 @@ export async function startConsoleServer(opts: {
 			case 'ping':
 				return reply({});
 			case 'tools/list':
-				reply({tools: toolList()});
+				reply({tools: opts.tools});
 				return onListed();
 			case 'tools/call':
 				return callTool(id, params, res);

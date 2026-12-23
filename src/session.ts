@@ -1,10 +1,14 @@
 import type {Readable, Writable} from 'node:stream';
 import type {CommandBridge, CommandConfirmRequest, Logger} from '../../../src/api.js';
 import {AcpConnection, AcpError, methodNotFound} from './acp.js';
+import {loginRefused, SignedOut, stopProcess} from './aside.js';
+import {NOT_CHECKED, type Judge} from './auto.js';
 import {
 	commandKey,
 	consoleServerName,
+	consoleToolSpecs,
 	createConsoleTools,
+	isConsoleTool,
 	neverAlways,
 	startConsoleServer,
 	type ConsoleServer,
@@ -38,7 +42,8 @@ import {
 } from './deps/chat.js';
 import {imaginePrompt, madeImage, type ImageStore} from './images.js';
 import {sanitizeText} from './kit.js';
-import {canonicalTool, consoleToolOf, contentText, isRecord, readCommands, readModel, readModes, readOptions, readPaths, readPlan, readToolCall, str, toolResultText, type Command, type ToolCall} from './map.js';
+import {canonicalTool, consoleToolOf, contentText, isRecord, readCommands, readModel, readModes, readOptions, readPaths, readPlan, readToolCall, serverToolOf, str, toolResultText, type Command, type ToolCall} from './map.js';
+import {TABLE_SERVER, type Table} from './table.js';
 
 export type AgentProcess = {
 	stdin: Writable;
@@ -78,6 +83,10 @@ export type GrokSessionOptions = {
 	fork?: {source: string; keep?: number; total: number};
 	// Where a prompt of the chat stands in yena's record.
 	promptAt?: (sessionId: string, uuid: string) => {index: number; total: number} | undefined;
+	// Auto mode: what looks at an action first, and what it may not decide.
+	auto?: {judge: Judge; userDecides: (request: ToolRequest) => boolean};
+	// A module chat: its tools instead of the console's.
+	table?: Table;
 	redact: (text: string) => string;
 	log: Logger;
 	// An edit the user need not confirm in acceptEdits mode: inside a writable root (the sandbox holds the rest).
@@ -85,6 +94,8 @@ export type GrokSessionOptions = {
 	// Every request is refused at once (an ask, a module session that shows no prompts).
 	denyAll?: boolean;
 	hooks?: SessionHooks;
+	// What session/new and session/load take besides the folder and the servers (a system prompt of its own).
+	meta?: Record<string, unknown>;
 	// Keeps the pictures grok makes.
 	images?: ImageStore;
 	now?: () => number;
@@ -97,11 +108,11 @@ export type GrokSessionOptions = {
 const PROTOCOL_VERSION = 1;
 const SILENCE_MS = 10 * 60 * 1000;
 const CANCEL_GRACE_MS = 8000;
-const KILL_GRACE_MS = 3000;
 // Grok connects to the console in its own time; a message sent before that finds no commands.
 const TOOLS_WAIT_MS = 5000;
 // The longest one request of a start may take; a start that hangs would leave grok running with no chat to close.
 const START_LIMIT_MS = 90_000;
+const SAID_KEEP = 6;
 const STDERR_KEEP = 4096;
 const MAX_TOOLS = 512;
 
@@ -124,15 +135,11 @@ const STOP_ERROR: Record<string, string> = {
 	refusal: 'Grok refused to answer',
 };
 
+// Shown with a question that auto mode left to the user.
+const whyAsked = (reason: string | undefined): ToolRequest['highlights'] => (reason === undefined ? [] : [{level: 'info', text: `Auto mode asks: ${reason}`}]);
+
 const cancelled = {outcome: {outcome: 'cancelled'}};
 const selected = (optionId: string) => ({outcome: {outcome: 'selected', optionId}});
-
-class SignedOut extends Error {}
-
-const loginRefused = (hello: unknown): boolean => {
-	const methods = isRecord(hello) ? hello['authMethods'] : undefined;
-	return Array.isArray(methods) && !methods.some(m => isRecord(m) && m['id'] === 'cached_token');
-};
 
 export class GrokChatSession implements ChatSession {
 	state: ChatState = 'idle';
@@ -159,7 +166,13 @@ export class GrokChatSession implements ChatSession {
 	private modelChanged = false;
 	private console: ConsoleServer | undefined;
 	private readonly consoleTools: ConsoleTools | undefined;
-	private consoleCalls = 0;
+	// Console commands, agents and checks of auto mode that run now: the CLI is silent because of them.
+	private busy = 0;
+	// What the user wrote last, for auto mode.
+	private said: string[] = [];
+	private autoFailed = false;
+	// Calls of agents that have no answer yet.
+	private readonly calling = new Set<string>();
 	// Console commands the user allowed for the rest of the chat.
 	private readonly approved = new Set<string>();
 	private msgSeq = 0;
@@ -170,6 +183,7 @@ export class GrokChatSession implements ChatSession {
 				stats: TurnStats;
 				interrupted: boolean;
 				timedOut: boolean;
+				ended: AbortController;
 				silence?: ReturnType<typeof setTimeout>;
 				grace?: ReturnType<typeof setTimeout>;
 		  }
@@ -179,11 +193,11 @@ export class GrokChatSession implements ChatSession {
 	private readonly tools = new Map<string, {call: ToolCall; shown: boolean; done: boolean; startedAt: number}>();
 
 	constructor(private readonly opts: GrokSessionOptions) {
-		this.mode = opts.mode === 'plan' || opts.mode === 'acceptEdits' ? opts.mode : 'default';
+		this.mode = opts.table || opts.mode === undefined || (opts.mode === 'auto' && !opts.auto) ? 'default' : opts.mode;
 		if (opts.resume !== undefined) this.sessionId = opts.resume;
 		this.fork = opts.fork;
 		this.wantedModel = opts.model;
-		if (opts.commandBridge && !opts.denyAll) {
+		if (opts.commandBridge && !opts.denyAll && !opts.table) {
 			this.consoleTools = createConsoleTools({
 				bridge: opts.commandBridge,
 				redact: opts.redact,
@@ -237,9 +251,12 @@ export class GrokChatSession implements ChatSession {
 	}
 
 	private async launch(): Promise<void> {
-		const server = this.consoleTools
-			? await startConsoleServer({name: consoleServerName(), call: (name, args, signal) => this.consoleCall(name, args, signal), log: this.opts.log})
-			: undefined;
+		const {table} = this.opts;
+		const server = table
+			? await startConsoleServer({name: TABLE_SERVER, tools: table.tools, call: (name, args, signal) => this.tableCall(table, name, args, signal), log: this.opts.log})
+			: this.consoleTools
+				? await startConsoleServer({name: consoleServerName(), tools: consoleToolSpecs(), call: (name, args, signal) => this.consoleCall(name, args, signal), log: this.opts.log})
+				: undefined;
 		if (this.isClosed()) {
 			server?.close();
 			throw new Error('The chat is closed');
@@ -290,11 +307,9 @@ export class GrokChatSession implements ChatSession {
 				clientCapabilities: {fs: {readTextFile: false, writeTextFile: false}, terminal: false},
 				clientInfo: {name: 'yena', version: '1'},
 			});
-			// Grok names the saved login only while xAI accepts it. Asked for it all the same, it starts a sign-in in a browser
-			// that nobody sees, and waits.
-			if (this.opts.auth === 'cached_token' && loginRefused(hello)) throw new SignedOut('Grok is not signed in: xAI no longer accepts the saved login. Run grok login.');
+			if (loginRefused(this.opts.auth, hello)) throw new SignedOut();
 			await call('authenticate', {methodId: this.opts.auth});
-			const base = {cwd: this.opts.cwd, mcpServers: server ? [server.entry] : []};
+			const base = {cwd: this.opts.cwd, mcpServers: server ? [server.entry] : [], ...(this.opts.meta && {_meta: this.opts.meta})};
 			let result: unknown;
 			if (this.sessionId !== undefined) {
 				result = await this.load(call, base, this.sessionId);
@@ -424,7 +439,9 @@ export class GrokChatSession implements ChatSession {
 		for (const i of images) blocks.push({type: 'image', mimeType: i.mediaType, data: i.data});
 		blocks.push({type: 'text', text: imaginePrompt(text) ?? text});
 		this.title ??= clampChars(text.replace(/\s+/g, ' ').trim(), 60) || undefined;
-		this.turn = {startedAt: this.now(), stats: new TurnStats(), interrupted: false, timedOut: false};
+		this.turn = {startedAt: this.now(), stats: new TurnStats(), interrupted: false, timedOut: false, ended: new AbortController()};
+		this.said = [...this.said, text].slice(-SAID_KEEP);
+		this.opts.table?.sent(text);
 		this.text = '';
 		this.thought = undefined;
 		this.tools.clear();
@@ -456,6 +473,7 @@ export class GrokChatSession implements ChatSession {
 		const turn = this.turn;
 		if (!turn) return;
 		this.turn = undefined;
+		turn.ended.abort();
 		clearTimeout(turn.silence);
 		clearTimeout(turn.grace);
 		if (turn.timedOut) {
@@ -470,6 +488,8 @@ export class GrokChatSession implements ChatSession {
 		for (const [id, t] of this.tools) {
 			if (t.shown && !t.done) this.ui({kind: 'tool-result', toolUseId: id, isError: true, text: 'Interrupted'});
 		}
+		for (const id of this.calling) this.ui({kind: 'tool-result', toolUseId: id, isError: true, text: 'Interrupted'});
+		this.calling.clear();
 		this.tools.clear();
 		this.console?.abort();
 		this.cancelPending('interrupted');
@@ -486,8 +506,8 @@ export class GrokChatSession implements ChatSession {
 		if (!turn) return;
 		clearTimeout(turn.silence);
 		turn.silence = setTimeout(() => {
-			// It is the user or a console command that takes long, not the model.
-			if (this.pending.size > 0 || this.consoleCalls > 0) return this.armSilence();
+			// It is the user, a console command or an agent that takes long, not the model.
+			if (this.pending.size > 0 || this.busy > 0) return this.armSilence();
 			turn.timedOut = true;
 			this.opts.log.warn('turn timed out');
 			void this.interrupt();
@@ -499,6 +519,7 @@ export class GrokChatSession implements ChatSession {
 		const turn = this.turn;
 		if (!turn || turn.grace) return;
 		turn.interrupted = true;
+		turn.ended.abort();
 		this.console?.abort();
 		this.cancelPending('interrupted');
 		if (this.sessionId && this.conn) this.conn.notify('session/cancel', {sessionId: this.sessionId});
@@ -513,8 +534,9 @@ export class GrokChatSession implements ChatSession {
 	}
 
 	setMode(mode: ChatMode): void {
-		if (mode === 'auto') {
-			this.emit({type: 'mode', mode: this.mode, error: 'Grok has no auto mode in yena'});
+		const refused = this.opts.table ? 'A module chat has no modes' : mode === 'auto' && !this.opts.auto ? 'Auto mode is not available in this chat' : undefined;
+		if (refused !== undefined) {
+			this.emit({type: 'mode', mode: this.mode, error: refused});
 			return;
 		}
 		const previous = this.mode;
@@ -561,27 +583,87 @@ export class GrokChatSession implements ChatSession {
 
 	// --- yena's console
 
-	private async consoleCall(name: ConsoleTool, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
+	private async consoleCall(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
 		const turn = this.turn;
-		if (!turn || turn.interrupted || !this.consoleTools) return {content: [{type: 'text', text: 'The chat is not answering now.'}], isError: true};
-		this.consoleCalls++;
+		if (!turn || turn.interrupted || !this.consoleTools || !isConsoleTool(name)) return {content: [{type: 'text', text: 'The chat is not answering now.'}], isError: true};
+		this.busy++;
 		try {
 			return await this.consoleTools.call(name, args, signal);
 		} finally {
-			this.consoleCalls--;
+			this.busy--;
 			if (this.turn) this.armSilence();
 		}
 	}
 
-	private confirmCommand(req: CommandConfirmRequest, signal: AbortSignal): Promise<boolean> {
-		if (signal.aborted || !this.turn || this.turn.interrupted) return Promise.resolve(false);
+	// --- the agents of a module chat
+
+	private async tableCall(table: Table, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
+		const turn = this.turn;
+		if (!turn || turn.interrupted) return {content: [{type: 'text', text: 'The chat is not answering now.'}], isError: true};
+		this.flushThought();
+		this.flushText(false);
+		this.busy++;
+		try {
+			return await table.call(name, args, AbortSignal.any([signal, turn.ended.signal]), event => {
+				// An ended turn has closed its calls already.
+				if (this.turn !== turn) return;
+				if (event.kind === 'tool-use') {
+					this.calling.add(event.toolUseId);
+					turn.stats.use(event.toolUseId, event.name, isRecord(event.input) ? event.input : {});
+				} else if (event.kind === 'tool-result') {
+					this.calling.delete(event.toolUseId);
+					turn.stats.result(event.toolUseId, event.isError);
+				}
+				this.ui(event);
+			});
+		} finally {
+			this.busy--;
+			if (this.turn) this.armSilence();
+		}
+	}
+
+	// --- auto mode
+
+	// Undefined when the action may run; otherwise why the user is asked.
+	private async autoAsks(action: {tool: string; input: Record<string, unknown>}): Promise<string | undefined> {
+		const turn = this.turn;
+		const auto = this.opts.auto;
+		if (!turn || !auto) return NOT_CHECKED;
+		this.busy++;
+		try {
+			const verdict = await auto.judge.judge({...action, cwd: this.opts.cwd}, this.said, turn.ended.signal);
+			// The mode can change while the check runs.
+			if (verdict.allow && this.mode === 'auto' && this.turn === turn && !turn.interrupted) return undefined;
+			if (verdict.reason === NOT_CHECKED && !this.autoFailed && this.turn === turn && !turn.interrupted) {
+				this.autoFailed = true;
+				this.emit({type: 'mode', mode: this.mode, error: 'Auto mode cannot check actions now, so yena asks you'});
+			}
+			return verdict.reason || 'auto mode was not sure';
+		} finally {
+			this.busy--;
+			if (this.turn) this.armSilence();
+		}
+	}
+
+	private async confirmCommand(req: CommandConfirmRequest, signal: AbortSignal): Promise<boolean> {
+		const stopped = (): boolean => signal.aborted || !this.turn || this.turn.interrupted;
+		if (stopped()) return false;
 		const key = commandKey(req);
 		// A question from a running command is always put to the user.
 		const question = req.question;
 		const alwaysOk = question === undefined && this.mode !== 'plan' && !neverAlways(key);
 		if (alwaysOk && this.approved.has(key)) {
 			this.emit({type: 'audit', entry: {outcome: 'always-allowed', toolName: 'Command', summary: clampChars(req.line, 200)}});
-			return Promise.resolve(true);
+			return true;
+		}
+		let unsure: string | undefined;
+		if (this.mode === 'auto' && question === undefined && !neverAlways(key)) {
+			unsure = await this.autoAsks({tool: 'yena console command', input: {command: req.line}});
+			if (stopped()) return false;
+			if (unsure === undefined) {
+				this.emit({type: 'audit', entry: {outcome: 'auto-accepted', toolName: 'Command', summary: clampChars(req.line, 200)}});
+				return true;
+			}
 		}
 		const seq = ++this.seq;
 		const request: ToolRequest = {
@@ -591,7 +673,7 @@ export class GrokChatSession implements ChatSession {
 			toolName: 'Command',
 			input: {command: req.line, ...(question !== undefined && {question})},
 			cwd: this.opts.cwd,
-			highlights: [],
+			highlights: whyAsked(unsure),
 			defaultToNo: false,
 			always: alwaysOk ? {label: `Yes, always for "${sanitizeText(key, 120)}"`} : false,
 			oversize: false,
@@ -642,6 +724,7 @@ export class GrokChatSession implements ChatSession {
 		this.conn?.end();
 		this.sessionId = undefined;
 		this.approved.clear();
+		this.said = [];
 		this.fork = undefined;
 		this.model = undefined;
 		this.title = undefined;
@@ -653,6 +736,8 @@ export class GrokChatSession implements ChatSession {
 		if (this.state === 'closed') return;
 		if (this.turn) this.endTurn('interrupted', undefined);
 		this.setState('closed');
+		this.opts.table?.close();
+		this.opts.auto?.judge.close();
 		if (this.proc) this.stop(this.proc);
 		this.conn?.end();
 	}
@@ -667,21 +752,7 @@ export class GrokChatSession implements ChatSession {
 	}
 
 	private stop(proc: AgentProcess): void {
-		try {
-			proc.stdin.end();
-			proc.kill('SIGTERM');
-		} catch {
-			return;
-		}
-		const killer = setTimeout(() => {
-			try {
-				proc.kill('SIGKILL');
-			} catch {
-				// already gone
-			}
-		}, KILL_GRACE_MS);
-		killer.unref?.();
-		proc.once('exit', () => clearTimeout(killer));
+		stopProcess(proc);
 	}
 
 	// --- agent to client
@@ -746,7 +817,8 @@ export class GrokChatSession implements ChatSession {
 	}
 
 	private onToolCall(update: Record<string, unknown>): void {
-		if (!this.turn) return;
+		// The calls of a module chat are shown by its table, as calls of agents.
+		if (!this.turn || this.opts.table) return;
 		const id = str(update['toolCallId']);
 		if (id === undefined) return;
 		const known = this.tools.get(id);
@@ -818,6 +890,7 @@ export class GrokChatSession implements ChatSession {
 		const request = this.toolRequest(call, allowAlways?.name);
 		// Yena's own console asks for itself, per command. The name is new at every start, so no other server has it.
 		if (allowOnce && consoleToolOf(call, this.console?.entry.name) !== undefined) return selected(allowOnce);
+		if (this.opts.table) return allowOnce && serverToolOf(call, this.console?.entry.name) !== undefined ? selected(allowOnce) : reject ? selected(reject) : cancelled;
 		const summary = clampChars(String(request.input['command'] ?? request.path ?? request.input['__mcpTool'] ?? ''), 200);
 		if (this.opts.denyAll) {
 			this.emit({type: 'audit', entry: {outcome: 'denied-by-policy', toolName: request.toolName, summary}});
@@ -832,6 +905,17 @@ export class GrokChatSession implements ChatSession {
 		) {
 			this.emit({type: 'audit', entry: {outcome: 'auto-accepted', toolName: request.toolName, summary}});
 			return selected(allowOnce);
+		}
+		if (this.mode === 'auto' && allowOnce && this.opts.auto?.userDecides(request) === false) {
+			const turn = this.turn;
+			const edit = (request.toolName === 'Edit' || request.toolName === 'Write') && request.path !== undefined && this.opts.editable?.(request.path) === true;
+			const unsure = edit ? undefined : await this.autoAsks({tool: request.toolName, input: request.input});
+			if (this.turn !== turn || turn.interrupted) return cancelled;
+			if (unsure === undefined) {
+				this.emit({type: 'audit', entry: {outcome: 'auto-accepted', toolName: request.toolName, summary}});
+				return selected(allowOnce);
+			}
+			request.highlights = whyAsked(unsure);
 		}
 		return new Promise(resolve => {
 			this.ask(request, d => {

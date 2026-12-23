@@ -3,7 +3,8 @@ import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import {bwrapArgs, configToml, isInside, literal, sandboxToml, type PolicyInput} from '../src/policy.js';
+import {bwrapArgs, configToml, isInside, literal, sandboxToml, userDecides, type PolicyInput} from '../src/policy.js';
+import {editableIn} from '../src/runtime.js';
 
 const dir = () => mkdtempSync(path.join(tmpdir(), 'grok-policy-'));
 
@@ -76,4 +77,17 @@ test('the mounts mask what is denied: a folder is empty, a file too, a missing p
 	assert.ok(line.includes(`--tmpfs ${root}/secret --remount-ro ${root}/secret`));
 	assert.ok(line.includes(`--ro-bind /empty ${root}/state.json`));
 	assert.ok(!line.includes('gone'));
+});
+
+test('a path a rules file asks about is left to the user in every mode', () => {
+	const asks = userDecides({askRead: ['/app/secret.txt'], askWrite: ['/app/deploy']}, '/app');
+	assert.equal(asks({toolName: 'Edit', path: '/app/deploy/x.sh', input: {}}), true);
+	assert.equal(asks({toolName: 'Edit', path: 'deploy/x.sh', input: {}}), true);
+	assert.equal(asks({toolName: 'Edit', path: '/app/src/x.ts', input: {}}), false);
+	assert.equal(asks({toolName: 'Bash', input: {command: 'cat ./secret.txt'}}), true);
+	assert.equal(asks({toolName: 'Bash', input: {command: 'ls'}}), false);
+	const editable = editableIn(['/app'], ['/app/deploy']);
+	assert.equal(editable('/app/src/x.ts'), true);
+	assert.equal(editable('/app/deploy/x.sh'), false);
+	assert.equal(editable('/etc/passwd'), false);
 });

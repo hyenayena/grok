@@ -25,6 +25,10 @@ export type Paths = {
 	grokHome: string;
 	stateFile: string;
 	historyDir: string;
+	// The folder of module chats: empty, so no project instructions or config reach them.
+	tableDir: string;
+	// The folder of the second Groks beside a chat; their conversations are thrown away.
+	asideDir: string;
 };
 
 export function resolvePaths(dataDir: string, moduleDir = MODULE_DIR): Paths {
@@ -39,6 +43,8 @@ export function resolvePaths(dataDir: string, moduleDir = MODULE_DIR): Paths {
 		grokHome: path.join(home, '.grok'),
 		stateFile: path.join(dataDir, 'state.json'),
 		historyDir: path.join(dataDir, 'history'),
+		tableDir: path.join(dataDir, 'table'),
+		asideDir: path.join(dataDir, 'aside'),
 	};
 }
 
@@ -117,6 +123,8 @@ export function buildEnv(base: NodeJS.ProcessEnv, home: string, grokHome: string
 	for (const k of ENV_KEEP) if (base[k] !== undefined) env[k] = base[k];
 	noProxy(env);
 	env['HOME'] = home;
+	// Grok 1.0 asks the model for a one-line summary of every turn, which yena shows nowhere.
+	env['GROK_TURN_SUMMARY'] = '0';
 	env['GROK_HOME'] = grokHome;
 	env['GROK_DISABLE_AUTOUPDATER'] = '1';
 	env['RUST_LOG'] = 'off';
@@ -182,7 +190,30 @@ export function writeGrokConfig(grokHome: string, input: PolicyInput): void {
 // What stands in for a denied file inside grok's mounts.
 export const emptyFile = (grokHome: string): string => path.join(grokHome, 'empty');
 
-export const editableIn = (roots: readonly string[]) => (p: string): boolean => isInside(p, roots);
+// Grok keeps every conversation under the folder it ran in.
+export function forgetAsides(paths: Paths): void {
+	rmSync(path.join(paths.grokHome, 'sessions', encodeURIComponent(paths.asideDir)), {recursive: true, force: true});
+}
+
+export const MCP_TOOLS: readonly string[] = ['search_tool', 'use_tool'];
+
+// An agent definition for `_meta` of session/new: this system prompt instead of grok's own, with the MCP tools or
+// none. An empty list, or one with only unknown names, gives grok 1.0 all of its tools, so "none" is a list taken back.
+export const agentMeta = (system: string, tools: 'mcp' | 'none'): Record<string, unknown> => ({
+	agentProfile: {
+		name: 'yena',
+		description: 'yena',
+		promptMode: 'full',
+		promptBody: system,
+		tools: MCP_TOOLS,
+		...(tools === 'none' && {disallowedTools: MCP_TOOLS}),
+		injectDefaultTools: false,
+		discoverSkills: false,
+	},
+});
+
+// Inside a writable folder, unless a rules file asks before that path is written.
+export const editableIn = (roots: readonly string[], ask: readonly string[] = []) => (p: string): boolean => isInside(p, roots) && !isInside(p, ask);
 
 export type SpawnSpec = {binary: string; cwd: string; env: NodeJS.ProcessEnv; model?: string; mounts?: string[]};
 

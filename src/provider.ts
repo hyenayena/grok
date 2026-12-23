@@ -8,16 +8,22 @@ import {
 	makeScrub,
 	type AskEnv,
 	type ChatEvent,
+	type ChatProfile,
 	type ChatProvider,
 	type OpenedChat,
 	type OpenEnv,
 	type OpenRequest,
 	type Origin,
 } from './deps/chat.js';
+import {Aside} from './aside.js';
+import {createJudge, JUDGE_TIMEOUT_MS, judgePrompt} from './auto.js';
 import {
+	agentMeta,
 	buildEnv,
 	editableIn,
 	emptyFile,
+	ensurePrivateDir,
+	forgetAsides,
 	gatherPolicy,
 	isInstalled,
 	keyHome,
@@ -31,10 +37,11 @@ import {
 	type SpawnSpec,
 } from './runtime.js';
 import {createImageStore} from './images.js';
-import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, type PolicyInput} from './policy.js';
+import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, userDecides, type PolicyInput} from './policy.js';
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
 import {isModelId, NOT_IN_RECORD, Store} from './store.js';
+import {checkTools, createTable, TABLE_SERVER} from './table.js';
 
 export type ProviderDeps = {
 	paths: Paths;
@@ -68,6 +75,12 @@ export const openSessions = (hub: Hub): GrokChatSession[] => [...hub.open.keys()
 
 const ASK_THERE = 'That chat is open; ask there, or start a new one';
 const ASK_TIMEOUT_MS = 5 * 60 * 1000;
+const ASIDE_IDLE_MS = 10 * 60 * 1000;
+const AGENT_TIMEOUT_MS = 3 * 60 * 1000;
+
+const tableSystem = (profile: ChatProfile): string => `${profile.appendSystemPrompt}
+
+The tools Agent and SendMessage are on the MCP server ${TABLE_SERVER}. Call them with use_tool: tool_name "${TABLE_SERVER}__Agent" with tool_input {"subagent_type": "<name>", "prompt": "<text>"}, and tool_name "${TABLE_SERVER}__SendMessage" with tool_input {"to": "<name>", "message": "<text>"}. These are their full schemas, so there is no need for search_tool.`;
 // The chat a new one copies: all of it, or up to and with prompt `until`.
 type ForkFrom = {source: string; until?: string; fork: {source: string; keep?: number; total: number}};
 
@@ -136,7 +149,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		return {auth: 'xai.api_key', account: key.account, home: home.home, grokHome: home.grokHome, apiKey: key.value, cleanup: home.remove};
 	};
 
-	const makeSession = async (prep: Prepared, opts: {resume?: string; model?: string; mode?: OpenRequest['mode']; readOnly?: boolean; record: boolean; notice: (text: string) => void; bridge?: CommandBridge; from?: ForkFrom}) => {
+	const makeSession = async (prep: Prepared, opts: {resume?: string; model?: string; mode?: OpenRequest['mode']; readOnly?: boolean; record: boolean; notice: (text: string) => void; bridge?: CommandBridge; from?: ForkFrom; profile?: ChatProfile}) => {
 		const rules = await (deps.rules ?? loadRulesPolicy)();
 		if (!rules) {
 			log.warn('rules module missing: tools off');
@@ -152,19 +165,58 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		// Without tools there is nothing to mask.
 		const mounted = process.platform === 'linux' && problem === undefined && !policy.toolsOff;
 		writeGrokConfig(prep.grokHome, policy);
-		const env = buildEnv(deps.env, prep.home, prep.grokHome, {...(prep.apiKey !== undefined && {apiKey: prep.apiKey}), profile: problem !== undefined ? NO_SANDBOX : opts.readOnly ? ASK_PROFILE : PROFILE});
+		const env = buildEnv(deps.env, prep.home, prep.grokHome, {...(prep.apiKey !== undefined && {apiKey: prep.apiKey}), profile: problem !== undefined ? NO_SANDBOX : opts.readOnly || opts.profile ? ASK_PROFILE : PROFILE});
 		const spawn = deps.spawn ?? spawnAgent;
 		const record = opts.record;
-		return new GrokChatSession({
-			spawn: launch => spawn({binary: paths.binary, cwd: paths.projectDir, env, ...(launch.model !== undefined && {model: launch.model}), ...(mounted && {mounts: bwrapArgs(policy, emptyFile(prep.grokHome))})}),
-			cwd: paths.projectDir,
+		const {profile} = opts;
+		const cwd = profile ? paths.tableDir : paths.projectDir;
+		if (profile) ensurePrivateDir(paths.tableDir);
+		const mounts = mounted && {mounts: bwrapArgs(policy, emptyFile(prep.grokHome))};
+		// A second Grok beside this chat, with nothing writable and no tools. It takes the model of the chat.
+		const aside = (system: string, o: {remembers: boolean; idleMs: number; timeoutMs: number}): Aside => {
+			ensurePrivateDir(paths.asideDir);
+			return new Aside({
+				...o,
+				spawn: () => spawn({binary: paths.binary, cwd: paths.asideDir, env: {...env, GROK_SANDBOX: problem !== undefined ? NO_SANDBOX : ASK_PROFILE}, ...(session.model !== undefined && {model: session.model}), ...mounts}),
+				auth: {methodId: prep.auth},
+				session: {cwd: paths.asideDir, mcpServers: [], _meta: agentMeta(system, 'none')},
+				redact,
+				log,
+			});
+		};
+		const session: GrokChatSession = new GrokChatSession({
+			spawn: launch => spawn({binary: paths.binary, cwd, env, ...(launch.model !== undefined && {model: launch.model}), ...mounts}),
+			cwd,
 			auth: prep.auth,
+			...(profile
+				? {
+						meta: agentMeta(tableSystem(profile), 'mcp'),
+						table: createTable({
+							profile,
+							voice: name => aside(profile.agents[name]!.prompt, {remembers: true, idleMs: profile.keepAliveMs ?? ASIDE_IDLE_MS, timeoutMs: AGENT_TIMEOUT_MS}),
+							redact,
+							log,
+						}),
+					}
+				: !opts.readOnly &&
+					!policy.toolsOff && {
+						auto: {
+							judge: createJudge({
+								voice: aside(
+									judgePrompt({projectDir: cwd, writable: policy.readOnlyChat ? [] : policy.writable, ask: [...policy.askRead, ...policy.askWrite], sandboxed: problem === undefined}),
+									{remembers: false, idleMs: ASIDE_IDLE_MS, timeoutMs: JUDGE_TIMEOUT_MS},
+								),
+								log,
+							}),
+							userDecides: userDecides(policy, cwd),
+						},
+					}),
 			...(opts.resume && {resume: opts.resume}),
 			...(opts.mode && {mode: opts.mode}),
 			redact,
 			log,
 			images: createImageStore(path.join(paths.dataDir, 'images'), prep.grokHome),
-			editable: editableIn(opts.readOnly || policy.readOnlyChat ? [] : policy.writable),
+			editable: editableIn(opts.readOnly || policy.readOnlyChat ? [] : policy.writable, policy.askWrite),
 			...((opts.readOnly || policy.toolsOff) && {denyAll: true}),
 			...(opts.model && {model: opts.model}),
 			...(opts.bridge && {commandBridge: opts.bridge}),
@@ -174,7 +226,8 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			hooks: {
 				forked: id => opts.from && store.fork(opts.from.source, id, opts.from.until),
 				session: (id, model) => {
-					if (!record) return;
+					// `chat continue` goes back to the last ordinary chat.
+					if (!record || profile) return;
 					store.update({lastSessionId: id, ...(model && isModelId(model) && {lastModel: model})});
 				},
 				user: (id, text) => record && store.user(id, text, randomUUID()),
@@ -182,6 +235,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 				turnEnd: (id, outcome) => record && store.end(id, outcome),
 			},
 		});
+		return session;
 	};
 
 	const runAsk = async (text: string, fresh: boolean, keyOnly: boolean, io: AskEnv): Promise<void> => {
@@ -234,7 +288,8 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 	const provider: ChatProvider = {
 		id: 'grok',
 		label: 'Grok Build',
-		modes: ['default', 'acceptEdits', 'plan'],
+		modes: ['default', 'acceptEdits', 'plan', 'auto'],
+		profiles: true,
 		redact,
 
 		admit: async origin => {
@@ -249,12 +304,13 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 
 		open: async (req: OpenRequest, io: OpenEnv): Promise<OpenedChat | undefined> => {
 			if (hub.asking) throw new Error('An ask is already running');
-			if (req.profile) throw new Error('Grok does not run module chats yet');
+			const {profile} = req;
+			if (profile) checkTools(profile);
 			const keyOnly = keyOnlyFor(req.origin);
 			const prep = await prepare(keyOnly);
 			const state = store.read();
 			const viaLogin = prep.auth === 'cached_token';
-			const wanted = req.resume ?? (req.fresh ? undefined : state.lastSessionId);
+			const wanted = req.resume ?? (req.fresh || profile ? undefined : state.lastSessionId);
 			if (req.resume && !viaLogin) {
 				prep.cleanup();
 				throw new Error('A chat of the signed-in Grok cannot be resumed with an API key');
@@ -267,8 +323,10 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			try {
 				if (openSessions(hub).length + hub.opening.size >= MAX_OPEN) throw new Error(`${MAX_OPEN} chats are open here, the most at once; end one first`);
 				if (!forking && isOpen(resume)) throw new Error('This chat is already open');
+				if (openSessions(hub).length + hub.opening.size === 0) forgetAsides(paths);
 				hub.opening.add(opening);
 				session = await makeSession(prep, {
+					...(profile && {profile}),
 					...(forking ? {from: forkFrom(resume, req.resumeAt)} : resume && {resume}),
 					...(model && {model}),
 					...(req.mode && {mode: req.mode}),
@@ -285,7 +343,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			}
 			if (resume) session.title = store.title(session.sessionId ?? resume);
 			hub.open.set(session, {startedAt: Date.now()});
-			log.info('chat opened', {auth: prep.auth, resumed: resume !== undefined, forked: forking, keyOnly});
+			log.info('chat opened', {auth: prep.auth, ...(profile && {profile: profile.id}), resumed: resume !== undefined, forked: forking, keyOnly});
 			return {
 				session,
 				scrub,
