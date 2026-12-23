@@ -71,9 +71,9 @@ test('the mounts mask what is denied: a folder is empty, a file too, a missing p
 	mkdirSync(path.join(root, 'secret'));
 	writeFileSync(path.join(root, 'state.json'), '{}');
 	writeFileSync(path.join(root, 'rules'), '');
-	const line = bwrapArgs({deny: [path.join(root, 'secret'), path.join(root, 'state.json'), path.join(root, 'gone')], readOnly: [path.join(root, 'rules')]}).join(' ');
+	const line = bwrapArgs({deny: [path.join(root, 'secret'), path.join(root, 'state.json'), path.join(root, 'gone')], readOnly: [path.join(root, 'rules')]}, '/empty').join(' ');
 	assert.ok(line.includes(`--ro-bind ${root}/rules ${root}/rules`));
 	assert.ok(line.includes(`--tmpfs ${root}/secret --remount-ro ${root}/secret`));
-	assert.ok(line.includes(`--ro-bind /dev/null ${root}/state.json`));
+	assert.ok(line.includes(`--ro-bind /empty ${root}/state.json`));
 	assert.ok(!line.includes('gone'));
 });

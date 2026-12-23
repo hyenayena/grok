@@ -8,6 +8,8 @@ import path from 'node:path';
 export const PROFILE = 'yena';
 // The same with nothing writable, for a one-shot ask that runs beside the chats.
 export const ASK_PROFILE = 'yena-ask';
+// Where the sandbox cannot hold: grok 1.0 would not start with a profile, and the shell is off.
+export const NO_SANDBOX = 'off';
 
 export type PolicyInput = {
 	// Folders grok may write: the isolated projects, their docs and stages.
@@ -118,13 +120,13 @@ export function configToml(input: PolicyInput): string {
 // The mounts grok starts in, on Linux. Its Landlock sandbox opens /dev/tty and, in a process with no terminal (yena's
 // service), fails and leaves grok running with no sandbox at all: here that name is /dev/null. Landlock also cannot take
 // anything back inside a folder it opened, so read-only paths are mounted so and denied ones are masked: an empty
-// folder, an empty file.
-export function bwrapArgs(input: Pick<PolicyInput, 'deny' | 'readOnly'>): string[] {
+// folder, an empty file (`empty`; not /dev/null, for grok shuts every name of a file it denies, and that is /dev/tty here).
+export function bwrapArgs(input: Pick<PolicyInput, 'deny' | 'readOnly'>, empty: string): string[] {
 	const args = ['--dev-bind', '/', '/', '--dev-bind', '/dev/null', '/dev/tty', '--die-with-parent'];
 	for (const r of uniq(input.readOnly.map(literal))) args.push('--ro-bind', r, r);
 	for (const d of uniq(input.deny.map(literal))) {
 		if (isDir(d)) args.push('--tmpfs', d, '--remount-ro', d);
-		else args.push('--ro-bind', '/dev/null', d);
+		else args.push('--ro-bind', empty, d);
 	}
 	return args;
 }

@@ -166,6 +166,8 @@ export type McpServerEntry = {type: 'http'; name: string; url: string; headers: 
 export type ConsoleServer = {
 	// What session/new and session/load take in mcpServers.
 	readonly entry: McpServerEntry;
+	// Settles when the CLI has asked for the tools: before that a message would find none.
+	readonly listed: Promise<void>;
 	// Ends the calls that run now (an interrupted turn); the server stays.
 	abort(): void;
 	close(): void;
@@ -199,6 +201,8 @@ export async function startConsoleServer(opts: {
 	const expected = digest(`Bearer ${token}`);
 	const running = new Map<string, AbortController>();
 	let host = '';
+	let onListed!: () => void;
+	const listed = new Promise<void>(resolve => (onListed = resolve));
 
 	const json = (res: ServerResponse, status: number, body?: unknown): void => {
 		if (body === undefined) res.writeHead(status).end();
@@ -262,7 +266,8 @@ export async function startConsoleServer(opts: {
 			case 'ping':
 				return reply({});
 			case 'tools/list':
-				return reply({tools: toolList()});
+				reply({tools: toolList()});
+				return onListed();
 			case 'tools/call':
 				return callTool(id, params, res);
 			default:
@@ -288,6 +293,7 @@ export async function startConsoleServer(opts: {
 	};
 	return {
 		entry: {type: 'http', name: opts.name, url: `http://${host}/mcp`, headers: [{name: 'Authorization', value: `Bearer ${token}`}]},
+		listed,
 		abort,
 		close: () => {
 			abort();

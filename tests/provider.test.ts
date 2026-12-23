@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import type {CredentialAccount, Credentials} from '../../../src/api.js';
 import {createGrokProvider, createHub, MAX_OPEN, MAX_WORKING} from '../src/provider.js';
-import {resolvePaths, sandboxEvent, type SpawnSpec} from '../src/runtime.js';
+import {keyHome, resolvePaths, sandboxEvent, sandboxProblem, type SpawnSpec} from '../src/runtime.js';
 import type {OpenedChat} from '../src/deps/chat.js';
 import {Store} from '../src/store.js';
 import {createGrokCommand} from '../src/commands.js';
@@ -349,4 +350,37 @@ test("grok starts in mounts that let its sandbox hold; where it cannot, the shel
 
 	assert.equal(sandboxEvent('{"enforced":false,"error":"x"}\n{"event_type":"ProfileApplied","enforced":true}\n'), undefined);
 	assert.equal(sandboxEvent('{"event_type":"ApplyFailed","enforced":false,"error":"Landlock path error"}'), 'Landlock path error');
+});
+
+// What grok's sandbox leaves in its home.
+const blocked = (grokHome: string): void => {
+	mkdirSync(path.join(grokHome, 'sandbox-blocked-dir.7'), {recursive: true});
+	writeFileSync(path.join(grokHome, 'sandbox-blocked.7'), '');
+	chmodSync(path.join(grokHome, 'sandbox-blocked-dir.7'), 0);
+	chmodSync(path.join(grokHome, 'sandbox-blocked.7'), 0);
+};
+
+test('the home of a key run goes away with the closed folder of the sandbox in it, and a link in it is not followed', () => {
+	const outside = mkdtempSync(path.join(tmpdir(), 'grok-outside-'));
+	writeFileSync(path.join(outside, 'kept'), 'x');
+	const old = keyHome();
+	blocked(old.grokHome);
+	utimesSync(old.home, 0, 0);
+	const home = keyHome();
+	assert.ok(!existsSync(old.home), 'an old one left behind is swept');
+	blocked(home.grokHome);
+	writeFileSync(path.join(home.grokHome, 'auth.json'), KEY);
+	symlinkSync(outside, path.join(home.grokHome, 'link'));
+	home.remove();
+	assert.ok(!existsSync(home.home));
+	assert.equal(readFileSync(path.join(outside, 'kept'), 'utf8'), 'x');
+	home.remove();
+});
+
+test('the check of the sandbox gives its result when grok left a closed folder', {skip: process.platform === 'linux' && spawnSync('bwrap', ['--dev-bind', '/', '/', 'true']).status !== 0}, async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'grok-bin-'));
+	const bin = path.join(dir, 'grok');
+	writeFileSync(bin, '#!/bin/sh\nmkdir "$GROK_HOME/sandbox-blocked-dir.7"\necho \'{"enforced":true}\' > "$GROK_HOME/sandbox-events.jsonl"\nchmod 000 "$GROK_HOME/sandbox-blocked-dir.7"\n');
+	chmodSync(bin, 0o755);
+	assert.equal(await sandboxProblem(bin, {PATH: process.env['PATH']}, {writable: [], readOnly: [], deny: [], askRead: [], askWrite: []}), undefined);
 });

@@ -64,7 +64,7 @@ test('the sandbox profile denies every existing denied path and keeps read-only 
 	const profile = sandboxToml(input);
 	const deny = listOf(profile, 'deny');
 	const readOnly = listOf(profile, 'read_only');
-	const mounts = bwrapArgs(input).join(' ');
+	const mounts = bwrapArgs(input, '/empty').join(' ');
 	for (const p of seen.policy!.deny) {
 		const lit = literal(p);
 		if (lit !== undefined) assert.ok(deny.includes(lit), p);

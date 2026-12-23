@@ -460,3 +460,20 @@ test("grok's own question about a console tool is answered for the user; one abo
 	assert.deepEqual(answers, ['once', 'no']);
 	session.close();
 });
+
+test('a tool call is shown once its kind is known', async () => {
+	const agent = new FakeAgent();
+	const {session, events} = make(agent);
+	await session.start();
+	session.send('run it');
+	const {msg} = await agent.nextRequest('session/prompt');
+	agent.update({sessionUpdate: 'tool_call', toolCallId: 't1', title: 'run_terminal_command', rawInput: {command: 'ls'}});
+	agent.update({sessionUpdate: 'tool_call_update', toolCallId: 't1', title: 'ls', kind: 'execute', rawInput: {command: 'ls'}});
+	agent.update({sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed'});
+	await tick(5);
+	agent.reply(msg.id!, {stopReason: 'end_turn'});
+	await turnEnd(events);
+	const uses = events.flatMap(e => (e.type === 'ui' && e.event.kind === 'tool-use' ? [e.event.name] : []));
+	assert.deepEqual(uses, ['Bash']);
+	session.close();
+});

@@ -90,12 +90,15 @@ export type GrokSessionOptions = {
 	now?: () => number;
 	silenceMs?: number;
 	cancelGraceMs?: number;
+	toolsWaitMs?: number;
 };
 
 const PROTOCOL_VERSION = 1;
 const SILENCE_MS = 10 * 60 * 1000;
 const CANCEL_GRACE_MS = 8000;
 const KILL_GRACE_MS = 3000;
+// Grok connects to the console in its own time; a message sent before that finds no commands.
+const TOOLS_WAIT_MS = 5000;
 const STDERR_KEEP = 4096;
 const MAX_TOOLS = 512;
 
@@ -292,6 +295,7 @@ export class GrokChatSession implements ChatSession {
 				if (id === undefined || id === '' || id.length > 200) throw new Error('Grok did not open a session');
 				this.sessionId = id;
 			}
+			if (server) await Promise.race([server.listed, new Promise<void>(r => setTimeout(r, this.opts.toolsWaitMs ?? TOOLS_WAIT_MS).unref())]);
 			this.model = readModel(result) ?? this.model;
 			this.modes = readModes(result);
 			this.modelChanged = false;
@@ -728,7 +732,8 @@ export class GrokChatSession implements ChatSession {
 		const entry = known ?? {call, shown: false, done: false, startedAt: this.now()};
 		entry.call = call;
 		this.tools.set(id, entry);
-		if (!entry.shown) {
+		// Grok 1.0 names the kind of a call only in the update that follows at once.
+		if (!entry.shown && (call.kind !== undefined || call.status === 'completed' || call.status === 'failed')) {
 			this.flushThought();
 			this.flushText(false);
 			const {name, input} = canonicalTool(call, this.console?.entry.name);

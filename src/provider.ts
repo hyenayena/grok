@@ -17,6 +17,7 @@ import {
 import {
 	buildEnv,
 	editableIn,
+	emptyFile,
 	gatherPolicy,
 	isInstalled,
 	keyHome,
@@ -30,7 +31,7 @@ import {
 	type SpawnSpec,
 } from './runtime.js';
 import {createImageStore} from './images.js';
-import {ASK_PROFILE, bwrapArgs, PROFILE, sandboxToml, type PolicyInput} from './policy.js';
+import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, type PolicyInput} from './policy.js';
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
 import {isModelId, NOT_IN_RECORD, Store} from './store.js';
@@ -101,7 +102,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 	// Asked once for a policy; a failure is asked again with the next chat.
 	let held: {policy: string; problem: Promise<string | undefined>} | undefined;
 	const sandbox = async (input: PolicyInput): Promise<string | undefined> => {
-		const policy = `${sandboxToml(input)}\n${bwrapArgs(input).join('\n')}`;
+		const policy = `${sandboxToml(input)}\n${bwrapArgs(input, '').join('\n')}`;
 		if (held?.policy !== policy) held = {policy, problem: (deps.sandboxProblem ?? (p => sandboxProblem(paths.binary, deps.env, p)))(input)};
 		const asked = held;
 		const problem = await asked.problem;
@@ -151,11 +152,11 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		// Without tools there is nothing to mask.
 		const mounted = process.platform === 'linux' && problem === undefined && !policy.toolsOff;
 		writeGrokConfig(prep.grokHome, policy);
-		const env = buildEnv(deps.env, prep.home, prep.grokHome, {...(prep.apiKey !== undefined && {apiKey: prep.apiKey}), profile: opts.readOnly ? ASK_PROFILE : PROFILE});
+		const env = buildEnv(deps.env, prep.home, prep.grokHome, {...(prep.apiKey !== undefined && {apiKey: prep.apiKey}), profile: problem !== undefined ? NO_SANDBOX : opts.readOnly ? ASK_PROFILE : PROFILE});
 		const spawn = deps.spawn ?? spawnAgent;
 		const record = opts.record;
 		return new GrokChatSession({
-			spawn: launch => spawn({binary: paths.binary, cwd: paths.projectDir, env, ...(launch.model !== undefined && {model: launch.model}), ...(mounted && {mounts: bwrapArgs(policy)})}),
+			spawn: launch => spawn({binary: paths.binary, cwd: paths.projectDir, env, ...(launch.model !== undefined && {model: launch.model}), ...(mounted && {mounts: bwrapArgs(policy, emptyFile(prep.grokHome))})}),
 			cwd: paths.projectDir,
 			auth: prep.auth,
 			...(opts.resume && {resume: opts.resume}),

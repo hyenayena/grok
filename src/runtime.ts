@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, chmodSync, lstatSync} from 'node:fs';
+import {existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, chmodSync, lstatSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -58,9 +58,49 @@ export const tmpRoot = (): string => path.join(tmpdir(), `yena-grok-${uid()}`);
 export function keyHome(): {home: string; grokHome: string; remove: () => void} {
 	const root = tmpRoot();
 	ensurePrivateDir(root);
+	sweepHomes();
 	const home = path.join(root, `key-${randomBytes(6).toString('hex')}`);
 	ensurePrivateDir(home);
-	return {home, grokHome: path.join(home, '.grok'), remove: () => rmSync(home, {recursive: true, force: true})};
+	return {home, grokHome: path.join(home, '.grok'), remove: () => removeHome(home)};
+}
+
+// Grok's sandbox leaves a folder and a file nobody may open in its home, and a folder that cannot be listed cannot be
+// removed. A home that stays behind all the same must not fail what ran in it; its key goes first.
+export function removeHome(home: string): void {
+	const quietly = (work: () => void): void => {
+		try {
+			work();
+		} catch {
+			// the rest is still tried
+		}
+	};
+	quietly(() => rmSync(path.join(home, '.grok', 'auth.json'), {force: true}));
+	const open = (dir: string): void => {
+		chmodSync(dir, 0o700);
+		for (const e of readdirSync(dir, {withFileTypes: true})) if (e.isDirectory()) quietly(() => open(path.join(dir, e.name)));
+	};
+	quietly(() => open(home));
+	quietly(() => rmSync(home, {recursive: true, force: true}));
+}
+
+const STALE_MS = 24 * 60 * 60 * 1000;
+
+// Homes of runs that are over, left by a crash or by a version that could not remove them.
+export function sweepHomes(now = Date.now()): void {
+	let names: string[];
+	try {
+		names = readdirSync(tmpRoot());
+	} catch {
+		return;
+	}
+	for (const n of names) {
+		const home = path.join(tmpRoot(), n);
+		try {
+			if (/^key-[0-9a-f]{12}$/.test(n) && now - lstatSync(home).mtimeMs > STALE_MS) removeHome(home);
+		} catch {
+			// gone already
+		}
+	}
 }
 
 // The console's MCP server is on the loopback interface, which no proxy reaches.
@@ -136,7 +176,11 @@ export function writeGrokConfig(grokHome: string, input: PolicyInput): void {
 	ensurePrivateDir(grokHome);
 	writePrivate(path.join(grokHome, 'config.toml'), configToml(input));
 	writePrivate(path.join(grokHome, 'sandbox.toml'), sandboxToml(input));
+	writePrivate(emptyFile(grokHome), '');
 }
+
+// What stands in for a denied file inside grok's mounts.
+export const emptyFile = (grokHome: string): string => path.join(grokHome, 'empty');
 
 export const editableIn = (roots: readonly string[]) => (p: string): boolean => isInside(p, roots);
 
@@ -155,7 +199,8 @@ export async function sandboxProblem(binary: string, base: NodeJS.ProcessEnv, in
 	try {
 		writeGrokConfig(home.grokHome, input);
 		const env = buildEnv(base, home.home, home.grokHome, {profile: PROFILE});
-		const proc = spawnAgent({binary, cwd: home.home, env, ...(process.platform === 'linux' && {mounts: bwrapArgs(input)})});
+		const proc = spawnAgent({binary, cwd: home.home, env, ...(process.platform === 'linux' && {mounts: bwrapArgs(input, emptyFile(home.grokHome))})});
+		let stderr = '';
 		const failed = await new Promise<string | undefined>(resolve => {
 			const timer = setTimeout(() => {
 				proc.kill('SIGKILL');
@@ -172,11 +217,12 @@ export async function sandboxProblem(binary: string, base: NodeJS.ProcessEnv, in
 			proc.stdin.on('error', () => undefined);
 			proc.stdin.end();
 			proc.stdout.resume();
-			proc.stderr.resume();
+			proc.stderr.on('data', (d: Buffer) => (stderr = (stderr + String(d)).slice(-4096)));
 		});
 		if (failed !== undefined) return failed;
-		const log = path.join(home.grokHome, 'sandbox-events.jsonl');
-		return existsSync(log) ? sandboxEvent(readFileSync(log, 'utf8')) : 'Grok did not apply its profile';
+		// Grok 1.0 keeps the log with the sessions, older ones in the home itself.
+		const log = ['sessions', ''].map(d => path.join(home.grokHome, d, 'sandbox-events.jsonl')).find(f => existsSync(f));
+		return log ? sandboxEvent(readFileSync(log, 'utf8')) : (/^error: (.+)$/m.exec(stderr)?.[1]?.slice(0, 200) ?? 'Grok did not apply its profile');
 	} catch {
 		return process.platform === 'linux' ? 'bubblewrap or Grok did not start' : 'Grok did not start';
 	} finally {

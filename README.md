@@ -33,9 +33,9 @@ Before every start the provider writes into grok's home:
 On Linux grok starts in bubblewrap (`bwrapArgs` in `src/policy.ts`), which closes three gaps of its own sandbox (Landlock):
 - it opens `/dev/tty`, and in a process with no terminal (yena's service) it fails and grok goes on with no sandbox: `/dev/tty` is `/dev/null` there;
 - it gives up over a file in `read_only`, so files (the rules files) are mounted read-only instead and only folders are listed;
-- it does not keep a command from reading a denied path, so denied folders are empty and denied files are `/dev/null`.
+- it does not keep a command from reading a denied path, so denied folders are empty and denied files are an empty file of grok's home (not `/dev/null`: grok shuts every name of a file it denies, `/dev/tty` included).
 
-Grok tells only `sandbox-events.jsonl` that its sandbox failed. So before the first chat with a policy it is started once with nothing to do (`sandboxProblem`), and the log is read. When the sandbox does not hold, the shell is off (`Bash(*)` denied) and the chat says so. The profile also closes the network to commands (`restrict_network` of `read-only`); grok's own web tools keep it.
+Grok tells `sandbox-events.jsonl` whether its sandbox holds (in `sessions/` since 1.0; 1.0 also refuses to start when it does not). So before the first chat with a policy it is started once with nothing to do (`sandboxProblem`), and the log is read. When the sandbox does not hold, grok runs with `GROK_SANDBOX=off` and the shell is off (`Bash(*)` denied) and the chat says so. The profile also closes the network to commands (`restrict_network` of `read-only`); grok's own web tools keep it.
 
 grok gets a small environment of its own (`PATH`, locale, `TZ`, proxies, `HOME`, `GROK_HOME`, `GROK_DISABLE_AUTOUPDATER=1`); yena's other variables, credentials included, are not passed.
 
