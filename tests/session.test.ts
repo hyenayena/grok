@@ -286,6 +286,34 @@ test('a failed start says what is missing', async () => {
 	session.close();
 });
 
+test('a login xAI no longer accepts is an error at once, with no sign-in nobody sees; a start that hangs ends', async () => {
+	const out = new FakeAgent();
+	out.handlers['initialize'] = () => ({protocolVersion: 1, authMethods: [{id: 'grok.com', name: 'Grok'}]});
+	const {session} = make(out);
+	await assert.rejects(session.start(), /^Error: Grok is not signed in: .* Run grok login\.$/);
+	assert.ok(!out.received.some(m => m.method === 'authenticate'));
+	assert.equal(out.killed.length, 1);
+	session.close();
+
+	const stuck = new FakeAgent();
+	stuck.handlers['authenticate'] = () => undefined;
+	const second = make(stuck, {startLimitMs: 30}).session;
+	await assert.rejects(second.start(), /did not answer authenticate in time/);
+	assert.equal(stuck.killed.length, 1);
+	second.close();
+});
+
+test('a chat closed while grok starts takes grok with it', async () => {
+	const agent = new FakeAgent();
+	agent.handlers['authenticate'] = () => undefined;
+	const {session} = make(agent);
+	const started = session.start();
+	while (!agent.received.some(m => m.method === 'authenticate')) await tick(2);
+	session.close();
+	await assert.rejects(started);
+	assert.ok(agent.killed.length > 0);
+});
+
 test('plan mode switches grok to its plan mode', async () => {
 	const agent = new FakeAgent();
 	const {session, events} = make(agent);

@@ -90,6 +90,7 @@ export type GrokSessionOptions = {
 	now?: () => number;
 	silenceMs?: number;
 	cancelGraceMs?: number;
+	startLimitMs?: number;
 	toolsWaitMs?: number;
 };
 
@@ -99,6 +100,8 @@ const CANCEL_GRACE_MS = 8000;
 const KILL_GRACE_MS = 3000;
 // Grok connects to the console in its own time; a message sent before that finds no commands.
 const TOOLS_WAIT_MS = 5000;
+// The longest one request of a start may take; a start that hangs would leave grok running with no chat to close.
+const START_LIMIT_MS = 90_000;
 const STDERR_KEEP = 4096;
 const MAX_TOOLS = 512;
 
@@ -123,6 +126,13 @@ const STOP_ERROR: Record<string, string> = {
 
 const cancelled = {outcome: {outcome: 'cancelled'}};
 const selected = (optionId: string) => ({outcome: {outcome: 'selected', optionId}});
+
+class SignedOut extends Error {}
+
+const loginRefused = (hello: unknown): boolean => {
+	const methods = isRecord(hello) ? hello['authMethods'] : undefined;
+	return Array.isArray(methods) && !methods.some(m => isRecord(m) && m['id'] === 'cached_token');
+};
 
 export class GrokChatSession implements ChatSession {
 	state: ChatState = 'idle';
@@ -263,13 +273,26 @@ export class GrokChatSession implements ChatSession {
 			this.opts.log.info('grok exited', {code, signal});
 			conn.end(new AcpError(this.exitMessage(code, signal)));
 		});
-		const call = (method: string, params: unknown) => Promise.race([conn.request(method, params), spawnError]);
+		const call = async (method: string, params: unknown): Promise<unknown> => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const late = new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`it did not answer ${method} in time`)), this.opts.startLimitMs ?? START_LIMIT_MS);
+			});
+			try {
+				return await Promise.race([conn.request(method, params), spawnError, late]);
+			} finally {
+				clearTimeout(timer);
+			}
+		};
 		try {
-			await call('initialize', {
+			const hello = await call('initialize', {
 				protocolVersion: PROTOCOL_VERSION,
 				clientCapabilities: {fs: {readTextFile: false, writeTextFile: false}, terminal: false},
 				clientInfo: {name: 'yena', version: '1'},
 			});
+			// Grok names the saved login only while xAI accepts it. Asked for it all the same, it starts a sign-in in a browser
+			// that nobody sees, and waits.
+			if (this.opts.auth === 'cached_token' && loginRefused(hello)) throw new SignedOut('Grok is not signed in: xAI no longer accepts the saved login. Run grok login.');
 			await call('authenticate', {methodId: this.opts.auth});
 			const base = {cwd: this.opts.cwd, mcpServers: server ? [server.entry] : []};
 			let result: unknown;
@@ -360,6 +383,7 @@ export class GrokChatSession implements ChatSession {
 	}
 
 	private startError(err: unknown): Error {
+		if (err instanceof SignedOut) return err;
 		const message = err instanceof Error ? err.message : String(err);
 		if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return new Error('Grok Build is not installed. Run modules/grok/bin/install.');
 		if (err instanceof AcpError && /auth/i.test(message)) {

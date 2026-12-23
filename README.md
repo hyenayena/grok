@@ -2,7 +2,7 @@
 
 Grok Build integration for yena: the chat provider `grok` (label `Grok Build`). It drives xAI's official, unmodified `grok` CLI over the Agent Client Protocol (`grok agent stdio`, JSON-RPC on stdin and stdout), the way xAI documents it for "integration into other apps". It never calls the xAI API itself and never reads grok's login tokens.
 
-It is a yena plugin (`runtime: "node"`, `entry: src/index.ts`, `install: bin/install`, version 0.1.5). It depends on core (the console tools' texts), chat `^0.7.54` (the contract and `registerChatProvider`) and md; rules (`^0.2.0`, what the chat may touch), account (`^0.9.3`, the `xai-key` kind) and project are optional and loaded at runtime. Without rules the chat only talks: `[permission] deny = ["*"]` refuses every tool (read-only ones included), nothing is writable, and the chat says so. `src/public.ts` gives `deniedPathsFor` (grok's home with its login), which the rules module closes to every other chat. It loads no UI: the views are chat's.
+It is a yena plugin (`runtime: "node"`, `entry: src/index.ts`, `install: bin/install`, version 0.1.7). It depends on core (the console tools' texts), chat `^0.7.54` (the contract and `registerChatProvider`) and md; rules (`^0.2.0`, what the chat may touch), account (`^0.9.3`, the `xai-key` kind) and project are optional and loaded at runtime. Without rules the chat only talks: `[permission] deny = ["*"]` refuses every tool (read-only ones included), nothing is writable, and the chat says so. `src/public.ts` gives `deniedPathsFor` (grok's home with its login), which the rules module closes to every other chat. It loads no UI: the views are chat's.
 
 ## Use
 
@@ -14,6 +14,8 @@ It is a yena plugin (`runtime: "node"`, `entry: src/index.ts`, `install: bin/ins
 ## Credentials and origin
 
 The user's and the assistant's chats run on the login; without a login they fall back to the API key. Everything else (unattended runs, module sessions, any unknown origin) runs on an API key only (`admit` refuses without one), the same rule as claude.
+
+Grok names the saved login at its start only while xAI accepts it. When it does not, the chat does not open and says to run `grok login`: asked to sign in all the same, grok would wait for a browser that nobody sees. Every other request of a start has 90 seconds; then grok is stopped and the chat says what it did not answer.
 
 A key run gets a home of its own in `/tmp/yena-grok-<uid>/key-<hex>` (0700), removed when the chat is flushed: grok writes the key into its `auth.json`, and a key next to the login would also change which one grok uses. A key run starts a new session every time (the login's sessions are not in its home) and is not recorded.
 

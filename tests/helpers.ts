@@ -26,7 +26,7 @@ export class FakeAgent {
 	private readonly waiters = new Map<number | string, (m: Msg) => void>();
 	private buffer = '';
 	handlers: Record<string, (params: any, msg: Msg) => unknown> = {
-		initialize: () => ({protocolVersion: 1, agentCapabilities: {loadSession: true}, authMethods: []}),
+		initialize: () => ({protocolVersion: 1, agentCapabilities: {loadSession: true}, authMethods: [{id: 'cached_token'}, {id: 'grok.com'}]}),
 		authenticate: () => ({}),
 		'session/new': () => ({sessionId: this.id, modes: {currentModeId: 'default', availableModes: [{id: 'default'}, {id: 'plan'}]}, configOptions: [{id: 'model', currentValue: 'grok-4.6'}]}),
 		'session/load': () => ({}),

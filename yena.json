@@ -1,6 +1,6 @@
 {
 	"name": "grok",
-	"version": "0.1.6",
+	"version": "0.1.7",
 	"category": "integration",
 	"description": "Grok Build integration",
 	"runtime": "node",
