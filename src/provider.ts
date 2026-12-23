@@ -40,6 +40,7 @@ import {createImageStore} from './images.js';
 import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, userDecides, type PolicyInput} from './policy.js';
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
+import {readInstructions} from './instructions.js';
 import {isModelId, NOT_IN_RECORD, Store} from './store.js';
 import {checkTools, createTable, TABLE_SERVER} from './table.js';
 
@@ -192,6 +193,10 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			spawn: launch => spawn({binary: paths.binary, cwd, env, ...(launch.model !== undefined && {model: launch.model}), ...mounts}),
 			cwd,
 			auth: prep.auth,
+			...(profile?.loadInstructions !== false && {
+				instructions: () => readInstructions(paths.hubDir, policy.deny, opts.notice),
+				instructionsOf: id => store.instructions(id),
+			}),
 			...(profile
 				? {
 						meta: agentMeta(tableSystem(profile), 'mcp'),
@@ -236,6 +241,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 				},
 				user: (id, text) => record && store.user(id, text, randomUUID()),
 				assistant: (id, text) => record && store.assistant(id, text),
+				instructions: (id, mark) => record && store.setInstructions(id, mark),
 				turnEnd: (id, outcome) => record && store.end(id, outcome),
 			},
 		});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, utimesSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
@@ -466,4 +466,56 @@ test('auto mode asks a second grok that has no tools', async () => {
 	assert.deepEqual(outcome, {outcome: 'selected', optionId: 'y'});
 	opened.close();
 	await opened.flush();
+});
+
+test('the CLAUDE.md of the md hub goes to every chat, not to a clan and not to the second grok', async () => {
+	const {provider, paths, agents} = setup({login: true});
+	mkdirSync(paths.hubDir, {recursive: true});
+	writeFileSync(path.join(paths.hubDir, 'CLAUDE.md'), 'Answer in Ukrainian.');
+	const hello = (i: number) => agents[i]!.received.find(m => m.method === 'initialize')!.params;
+	const opened = (await provider.open({origin: 'user', fresh: true, mode: 'auto'}, io))!;
+	assert.match(hello(0)._meta.rules, /Answer in Ukrainian\.$/);
+	agents[0]!.handlers['session/prompt'] = () => {
+		void agents[0]!.ask('session/request_permission', {sessionId: 'sess-1', toolCall: {toolCallId: 'r', title: 'ls', kind: 'execute', rawInput: {command: 'ls'}}, options: [{optionId: 'y', name: 'Allow', kind: 'allow_once'}]});
+		return undefined;
+	};
+	opened.session.send('list');
+	while (opened.session.pendingPermissions.length === 0) await tick(2);
+	assert.equal(hello(1)._meta, undefined, 'the check of auto mode');
+	opened.close();
+	await opened.flush();
+	const table = (await provider.open({origin: 'user', fresh: true, profile: {...clan, loadInstructions: false}}, io))!;
+	assert.equal(hello(2)._meta, undefined);
+	table.close();
+	await table.flush();
+});
+
+test('a chat opened again is told once of a changed CLAUDE.md, and its copy knows what it has', async () => {
+	const {provider, paths, agents, store} = setup({login: true});
+	mkdirSync(paths.hubDir, {recursive: true});
+	const write = (text: string) => writeFileSync(path.join(paths.hubDir, 'CLAUDE.md'), text);
+	const ask = async (req: object, ...texts: string[]): Promise<string[]> => {
+		const opened = (await provider.open({origin: 'user', fresh: false, ...req}, io))!;
+		for (const t of texts) {
+			opened.session.send(t);
+			while (opened.session.state === 'running') await tick(2);
+		}
+		opened.close();
+		await opened.flush();
+		return agents.at(-1)!.received.filter(m => m.method === 'session/prompt').map(m => m.params.prompt.map((b: {text: string}) => b.text).join('|'));
+	};
+	write('ONE');
+	assert.deepEqual(await ask({fresh: true}, 'a'), ['a'], 'it is in the system prompt');
+	assert.deepEqual(await ask({resume: 'sess-1'}, 'b'), ['b']);
+	write('TWO');
+	const told = await ask({resume: 'sess-1'}, '/compact', 'c', 'd');
+	assert.equal(told[0], '/compact', 'a command goes alone');
+	assert.match(told[1]!, /^These instructions replace[\s\S]*TWO\|c$/);
+	assert.equal(told[2], 'd');
+	assert.deepEqual(await ask({resume: 'sess-1'}, 'e'), ['e']);
+	store.fork('sess-1', 'copy', store.prompts('sess-1')[1]!.uuid);
+	assert.notEqual(store.instructions('copy'), store.instructions('sess-1'), 'a copy cut before the change has the old text');
+	unlinkSync(path.join(paths.hubDir, 'CLAUDE.md'));
+	assert.match((await ask({resume: 'sess-1'}, 'f'))[0]!, /taken away[^|]*\|f$/);
+	assert.deepEqual(store.history('sess-1').filter(m => m.role === 'user').map(m => m.text), ['a', 'b', '/compact', 'c', 'd', 'e', 'f']);
 });

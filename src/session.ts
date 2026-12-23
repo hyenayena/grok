@@ -41,6 +41,7 @@ import {
 	type UiEvent,
 } from './deps/chat.js';
 import {imaginePrompt, madeImage, type ImageStore} from './images.js';
+import {changedInstructions, markOf} from './instructions.js';
 import {sanitizeText} from './kit.js';
 import {canonicalTool, consoleToolOf, contentText, isRecord, readCommands, readModel, readModes, readOptions, readPaths, readPlan, readToolCall, serverToolOf, str, toolResultText, type Command, type ToolCall} from './map.js';
 import {TABLE_SERVER, type Table} from './table.js';
@@ -65,6 +66,8 @@ export type SessionHooks = {
 	session?(sessionId: string, model: string | undefined): void;
 	user?(sessionId: string, text: string): void;
 	assistant?(sessionId: string, text: string): void;
+	// The chat has these instructions now (their mark).
+	instructions?(sessionId: string, mark: string): void;
 	turnEnd?(sessionId: string, outcome: TurnOutcome): void;
 };
 
@@ -94,6 +97,10 @@ export type GrokSessionOptions = {
 	// Every request is refused at once (an ask, a module session that shows no prompts).
 	denyAll?: boolean;
 	hooks?: SessionHooks;
+	// The user's standing instructions, read at every start; grok adds them to its system prompt.
+	instructions?: () => string | undefined;
+	// The mark of the ones a recorded chat has.
+	instructionsOf?: (sessionId: string) => string | undefined;
 	// What session/new and session/load take besides the folder and the servers (a system prompt of its own).
 	meta?: Record<string, unknown>;
 	// Keeps the pictures grok makes.
@@ -176,6 +183,10 @@ export class GrokChatSession implements ChatSession {
 	// Console commands the user allowed for the rest of the chat.
 	private readonly approved = new Set<string>();
 	private msgSeq = 0;
+	// The standing instructions as read at the last start, and the marks of those the chat has and its record names.
+	private rules: string | undefined;
+	private given: string | undefined;
+	private recorded: string | undefined;
 
 	private turn:
 		| {
@@ -302,7 +313,10 @@ export class GrokChatSession implements ChatSession {
 			}
 		};
 		try {
+			const rules = this.opts.instructions?.();
+			const source = this.sessionId ?? this.fork?.source;
 			const hello = await call('initialize', {
+				...(rules !== undefined && {_meta: {rules}}),
 				protocolVersion: PROTOCOL_VERSION,
 				clientCapabilities: {fs: {readTextFile: false, writeTextFile: false}, terminal: false},
 				clientInfo: {name: 'yena', version: '1'},
@@ -334,6 +348,9 @@ export class GrokChatSession implements ChatSession {
 				this.sessionId = id;
 			}
 			if (server) await Promise.race([server.listed, new Promise<void>(r => setTimeout(r, this.opts.toolsWaitMs ?? TOOLS_WAIT_MS).unref())]);
+			this.rules = rules;
+			if (source === undefined) this.given = markOf(rules);
+			else this.given ??= this.recorded = this.opts.instructionsOf?.(source) ?? '';
 			this.model = readModel(result) ?? this.model;
 			this.modes = readModes(result);
 			this.modelChanged = false;
@@ -447,10 +464,10 @@ export class GrokChatSession implements ChatSession {
 		this.tools.clear();
 		this.setState('running');
 		this.emit({type: 'sent', text});
-		void this.runTurn(blocks, text);
+		void this.runTurn(blocks, text, plain);
 	}
 
-	private async runTurn(prompt: PromptBlock[], text: string): Promise<void> {
+	private async runTurn(prompt: PromptBlock[], text: string, plain: boolean): Promise<void> {
 		let outcome: TurnOutcome = 'error';
 		let error: string | undefined;
 		this.armSilence();
@@ -459,7 +476,11 @@ export class GrokChatSession implements ChatSession {
 			const sessionId = this.sessionId!;
 			this.opts.hooks?.user?.(sessionId, text);
 			this.opts.log.info('turn started', {blocks: prompt.length, chars: text.length});
-			const result = await this.conn!.request('session/prompt', {sessionId, prompt});
+			const mark = markOf(this.rules);
+			const changed = !plain && mark !== this.given;
+			const result = await this.conn!.request('session/prompt', {sessionId, prompt: changed ? [{type: 'text', text: changedInstructions(this.rules)}, ...prompt] : prompt});
+			if (changed) this.given = mark;
+			if (this.given !== undefined && this.given !== this.recorded) this.opts.hooks?.instructions?.(sessionId, (this.recorded = this.given));
 			const reason = isRecord(result) ? str(result['stopReason']) : undefined;
 			outcome = (reason !== undefined ? STOP_OUTCOME[reason] : undefined) ?? 'ok';
 			if (reason !== undefined && STOP_ERROR[reason] !== undefined) error = STOP_ERROR[reason];
@@ -723,6 +744,8 @@ export class GrokChatSession implements ChatSession {
 		if (this.proc) this.stop(this.proc);
 		this.conn?.end();
 		this.sessionId = undefined;
+		this.given = undefined;
+		this.recorded = undefined;
 		this.approved.clear();
 		this.said = [];
 		this.fork = undefined;

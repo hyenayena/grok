@@ -21,7 +21,9 @@ type Entry =
 	| {t: number; role: 'user'; text: string; uuid: string}
 	| {t: number; role: 'assistant'; text: string}
 	| {t: number; role: 'title'; text: string}
-	| {t: number; role: 'end'; outcome: string};
+	| {t: number; role: 'end'; outcome: string}
+	// Which CLAUDE.md the chat has.
+	| {t: number; role: 'instructions'; mark: string};
 
 export class Store {
 	constructor(
@@ -75,6 +77,15 @@ export class Store {
 
 	end(id: string, outcome: string): void {
 		this.append(id, {t: Date.now(), role: 'end', outcome});
+	}
+
+	setInstructions(id: string, mark: string): void {
+		this.append(id, {t: Date.now(), role: 'instructions', mark});
+	}
+
+	instructions(id: string): string | undefined {
+		const last = this.entries(id).filter(e => e.role === 'instructions').at(-1);
+		return last && last.role === 'instructions' && typeof last.mark === 'string' ? last.mark : undefined;
 	}
 
 	rename(id: string, title: string): void {
