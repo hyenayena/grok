@@ -1,6 +1,17 @@
 import type {Readable, Writable} from 'node:stream';
-import type {Logger} from '../../../src/api.js';
+import type {CommandBridge, CommandConfirmRequest, Logger} from '../../../src/api.js';
 import {AcpConnection, AcpError, methodNotFound} from './acp.js';
+import {
+	commandKey,
+	consoleServerName,
+	createConsoleTools,
+	neverAlways,
+	startConsoleServer,
+	type ConsoleServer,
+	type ConsoleTool,
+	type ConsoleTools,
+	type ToolResult,
+} from './console.js';
 import {
 	BASH_REVIEW_MAX,
 	checkImages,
@@ -11,6 +22,7 @@ import {
 	previewNewFile,
 	SHELL_LIMITS,
 	TurnStats,
+	type AuditEntry,
 	type ChatEvent,
 	type ChatImage,
 	type ChatMode,
@@ -25,7 +37,8 @@ import {
 	type UiEvent,
 } from './deps/chat.js';
 import {imaginePrompt, madeImage, type ImageStore} from './images.js';
-import {canonicalTool, contentText, isRecord, readCommands, readModel, readModes, readOptions, readPlan, readToolCall, str, toolResultText, type Command, type ToolCall} from './map.js';
+import {sanitizeText} from './kit.js';
+import {canonicalTool, consoleToolOf, contentText, isRecord, readCommands, readModel, readModes, readOptions, readPaths, readPlan, readToolCall, str, toolResultText, type Command, type ToolCall} from './map.js';
 
 export type AgentProcess = {
 	stdin: Writable;
@@ -38,7 +51,12 @@ export type AgentProcess = {
 
 export type AuthMethod = 'cached_token' | 'xai.api_key';
 
+// What a start of the CLI depends on: the name of the console's MCP server (when the chat has it) and the model.
+export type Launch = {server?: string; model?: string};
+
 export type SessionHooks = {
+	// The chat went on under a new id, as a copy of the one it was forked from.
+	forked?(sessionId: string): void;
 	session?(sessionId: string, model: string | undefined): void;
 	user?(sessionId: string, text: string): void;
 	assistant?(sessionId: string, text: string): void;
@@ -46,12 +64,20 @@ export type SessionHooks = {
 };
 
 export type GrokSessionOptions = {
-	spawn: () => AgentProcess;
+	spawn: (launch: Launch) => AgentProcess;
 	cwd: string;
 	auth: AuthMethod;
 	resume?: string;
 	mode?: ChatMode;
-	rules?: string;
+	model?: string;
+	// Yena's console: with it the chat gets the console tools.
+	commandBridge?: CommandBridge;
+	// Throws when no more chats may work now.
+	admitTurn?: () => void;
+	// Opens a copy of this chat instead; `keep`: only its first prompts, of `total`.
+	fork?: {source: string; keep?: number; total: number};
+	// Where a prompt of the chat stands in yena's record.
+	promptAt?: (sessionId: string, uuid: string) => {index: number; total: number} | undefined;
 	redact: (text: string) => string;
 	log: Logger;
 	// An edit the user need not confirm in acceptEdits mode: inside a writable root (the sandbox holds the rest).
@@ -77,7 +103,7 @@ const TOOL_NAMES: ReadonlySet<string> = new Set(['Bash', 'Edit', 'Write', 'Read'
 
 type PromptBlock = {type: 'text'; text: string} | {type: 'image'; mimeType: string; data: string};
 
-type Pending = {request: ToolRequest; resolve: (r: unknown) => void; allowOnce?: string; allowAlways?: string; reject?: string};
+type Pending = {request: ToolRequest; settle: (d: PermissionDecision) => AuditEntry['outcome']};
 
 const STOP_OUTCOME: Record<string, TurnOutcome> = {
 	end_turn: 'ok',
@@ -115,6 +141,14 @@ export class GrokChatSession implements ChatSession {
 	private modes: string[] = [];
 	private stderr = '';
 	private seq = 0;
+	private fork: GrokSessionOptions['fork'];
+	private wantedModel: string | undefined;
+	private modelChanged = false;
+	private console: ConsoleServer | undefined;
+	private readonly consoleTools: ConsoleTools | undefined;
+	private consoleCalls = 0;
+	// Console commands the user allowed for the rest of the chat.
+	private readonly approved = new Set<string>();
 	private msgSeq = 0;
 
 	private turn:
@@ -134,6 +168,16 @@ export class GrokChatSession implements ChatSession {
 	constructor(private readonly opts: GrokSessionOptions) {
 		this.mode = opts.mode === 'plan' || opts.mode === 'acceptEdits' ? opts.mode : 'default';
 		if (opts.resume !== undefined) this.sessionId = opts.resume;
+		this.fork = opts.fork;
+		this.wantedModel = opts.model;
+		if (opts.commandBridge && !opts.denyAll) {
+			this.consoleTools = createConsoleTools({
+				bridge: opts.commandBridge,
+				redact: opts.redact,
+				log: opts.log,
+				confirm: (req, signal) => this.confirmCommand(req, signal),
+			});
+		}
 	}
 
 	get pendingPermissions(): readonly PermissionRequest[] {
@@ -172,7 +216,7 @@ export class GrokChatSession implements ChatSession {
 	// Starts grok, signs in and opens (or loads) the session; a later call after grok died starts it again.
 	start(): Promise<void> {
 		if (this.state === 'closed') return Promise.reject(new Error('The chat is closed'));
-		if (this.conn && !this.conn.closed) return Promise.resolve();
+		if (this.conn && !this.conn.closed && !this.starting) return this.modelChanged ? this.syncModel().catch(() => undefined) : Promise.resolve();
 		this.starting ??= this.launch().finally(() => {
 			this.starting = undefined;
 		});
@@ -180,7 +224,21 @@ export class GrokChatSession implements ChatSession {
 	}
 
 	private async launch(): Promise<void> {
-		const proc = this.opts.spawn();
+		const server = this.consoleTools
+			? await startConsoleServer({name: consoleServerName(), call: (name, args, signal) => this.consoleCall(name, args, signal), log: this.opts.log})
+			: undefined;
+		if (this.isClosed()) {
+			server?.close();
+			throw new Error('The chat is closed');
+		}
+		let proc: AgentProcess;
+		try {
+			proc = this.opts.spawn({...(server && {server: server.entry.name}), ...(this.wantedModel !== undefined && {model: this.wantedModel})});
+		} catch (err) {
+			server?.close();
+			throw this.startError(err);
+		}
+		this.console = server;
 		this.proc = proc;
 		this.stderr = '';
 		proc.stderr.setEncoding('utf8');
@@ -192,7 +250,10 @@ export class GrokChatSession implements ChatSession {
 		const conn = new AcpConnection(proc.stdout, proc.stdin, {
 			notification: (method, params) => this.onNotification(method, params),
 			request: (method, params) => this.onRequest(method, params),
-			closed: err => this.onClosed(conn, err),
+			closed: err => {
+				server?.close();
+				this.onClosed(conn, err);
+			},
 		});
 		this.conn = conn;
 		proc.once('exit', (code, signal) => {
@@ -207,33 +268,86 @@ export class GrokChatSession implements ChatSession {
 				clientInfo: {name: 'yena', version: '1'},
 			});
 			await call('authenticate', {methodId: this.opts.auth});
-			const base = {cwd: this.opts.cwd, mcpServers: []};
+			const base = {cwd: this.opts.cwd, mcpServers: server ? [server.entry] : []};
 			let result: unknown;
 			if (this.sessionId !== undefined) {
-				this.loading = true;
-				try {
-					result = await call('session/load', {...base, sessionId: this.sessionId});
-				} finally {
-					this.loading = false;
+				result = await this.load(call, base, this.sessionId);
+			} else if (this.fork) {
+				const {source, keep, total} = this.fork;
+				const forked = await call('_x.ai/session/fork', {sourceSessionId: source, sourceCwd: this.opts.cwd, newCwd: this.opts.cwd});
+				const id = isRecord(forked) ? str(forked['newSessionId']) : undefined;
+				if (id === undefined || id === '' || id.length > 200) throw new Error('Grok did not copy the chat');
+				result = await this.load(call, base, id);
+				if (keep !== undefined && keep < total) {
+					await this.checkPoints(call, id, total);
+					const cut = await call('_x.ai/rewind/execute', {sessionId: id, targetPromptIndex: keep, mode: 'conversation_only', force: true});
+					if (!isRecord(cut) || cut['success'] !== true) throw new Error('Grok did not rewind the chat');
 				}
+				this.sessionId = id;
+				this.fork = undefined;
+				this.opts.hooks?.forked?.(id);
 			} else {
-				result = await call('session/new', {...base, ...(this.opts.rules && {_meta: {rules: this.opts.rules}})});
+				result = await call('session/new', base);
 				const id = isRecord(result) ? str(result['sessionId']) : undefined;
 				if (id === undefined || id === '' || id.length > 200) throw new Error('Grok did not open a session');
 				this.sessionId = id;
 			}
 			this.model = readModel(result) ?? this.model;
 			this.modes = readModes(result);
+			this.modelChanged = false;
+			// A loaded chat comes back with the model it had.
+			if (this.wantedModel !== undefined && this.wantedModel !== this.model) await this.syncModel().catch(() => undefined);
 			this.ui({kind: 'session', sessionId: this.sessionId, ...(this.model !== undefined && {model: this.model})});
 			this.opts.hooks?.session?.(this.sessionId, this.model);
 			if (this.mode === 'plan') await this.applyMode('plan');
 		} catch (err) {
+			server?.close();
 			this.stop(proc);
 			throw this.startError(err);
 		}
 	}
 
 	private loading = false;
+
+	private async load(call: (method: string, params: unknown) => Promise<unknown>, base: Record<string, unknown>, sessionId: string): Promise<unknown> {
+		this.loading = true;
+		try {
+			return await call('session/load', {...base, sessionId});
+		} finally {
+			this.loading = false;
+		}
+	}
+
+	// Grok counts prompts by position, so its list and yena's record must be as long as each other.
+	private async checkPoints(call: (method: string, params: unknown) => Promise<unknown>, sessionId: string, total: number): Promise<Record<string, unknown>[]> {
+		const r = await call('_x.ai/rewind/points', {sessionId});
+		const points = isRecord(r) && Array.isArray(r['rewind_points']) ? r['rewind_points'].filter(isRecord) : [];
+		if (points.length !== total) throw new Error(`Grok keeps ${points.length} messages of this chat and yena ${total}, so it cannot be rewound safely`);
+		return points;
+	}
+
+	// Puts the files grok changed since a message back; files changed by someone else after grok are left, with all the rest.
+	async rewindFiles(uuid: string): Promise<{canRewind: boolean; error?: string; filesChanged?: string[]}> {
+		if (this.state === 'running') return {canRewind: false, error: 'yena is still answering'};
+		const at = this.sessionId === undefined ? undefined : this.opts.promptAt?.(this.sessionId, uuid);
+		if (!at) return {canRewind: false, error: 'the message is not in the record of this chat'};
+		try {
+			await this.start();
+			const call = (method: string, params: unknown) => this.conn!.request(method, params);
+			const sessionId = this.sessionId!;
+			const points = await this.checkPoints(call, sessionId, at.total);
+			if (!points.slice(at.index).some(p => p['has_file_changes'] === true)) return {canRewind: true, filesChanged: []};
+			const rewind = (force: boolean) => call('_x.ai/rewind/execute', {sessionId, targetPromptIndex: at.index, mode: 'files_only', force});
+			const look = await rewind(false);
+			const conflicts = isRecord(look) ? readPaths(look['conflicts']) : [];
+			if (conflicts.length > 0) return {canRewind: false, error: `changed since by something else: ${conflicts.slice(0, 5).join(', ')}`};
+			const done = await rewind(true);
+			if (!isRecord(done) || done['success'] !== true) return {canRewind: false, error: (isRecord(done) ? str(done['error']) : undefined) ?? 'Grok did not restore the files'};
+			return {canRewind: true, filesChanged: readPaths(done['reverted_files'])};
+		} catch (err) {
+			return {canRewind: false, error: this.opts.redact(err instanceof Error ? err.message : String(err))};
+		}
+	}
 
 	private exitMessage(code: number | null, signal: NodeJS.Signals | null): string {
 		const tail = this.opts.redact(this.stderr.trim().split('\n').slice(-3).join(' ')).slice(0, 500);
@@ -258,17 +372,15 @@ export class GrokChatSession implements ChatSession {
 		if (this.conn !== conn) return;
 		this.conn = undefined;
 		this.proc = undefined;
-		for (const [id, p] of this.pending) {
-			p.resolve(cancelled);
-			this.emit({type: 'permission-resolved', id, pending: this.pending.size - 1});
-		}
-		this.pending.clear();
+		this.console = undefined;
+		this.cancelPending('closed');
 		if (err && this.state !== 'closed') this.opts.log.warn('grok connection closed', {errClass: err.name});
 	}
 
 	send(text: string, opts: SendOptions = {}): void {
 		if (this.state === 'closed') throw new Error('The chat is closed');
 		if (this.state === 'running') throw new Error('yena is still answering');
+		this.opts.admitTurn?.();
 		const images = opts.images ?? [];
 		checkImages(images);
 		const blocks: PromptBlock[] = [];
@@ -331,11 +443,8 @@ export class GrokChatSession implements ChatSession {
 			if (t.shown && !t.done) this.ui({kind: 'tool-result', toolUseId: id, isError: true, text: 'Interrupted'});
 		}
 		this.tools.clear();
-		for (const [id, p] of this.pending) {
-			p.resolve(cancelled);
-			this.emit({type: 'permission-resolved', id, pending: this.pending.size - 1});
-		}
-		this.pending.clear();
+		this.console?.abort();
+		this.cancelPending('interrupted');
 		this.ui({kind: 'result', ok: outcome === 'ok', subtype: outcome, ...(error !== undefined && {errors: [error]}), ...(this.sessionId && {sessionId: this.sessionId})});
 		const summary = turn.stats.finish(this.now() - turn.startedAt, 0);
 		this.opts.log.info('turn ended', {outcome, ms: summary.durationMs, tools: summary.tools});
@@ -349,6 +458,8 @@ export class GrokChatSession implements ChatSession {
 		if (!turn) return;
 		clearTimeout(turn.silence);
 		turn.silence = setTimeout(() => {
+			// It is the user or a console command that takes long, not the model.
+			if (this.pending.size > 0 || this.consoleCalls > 0) return this.armSilence();
 			turn.timedOut = true;
 			this.opts.log.warn('turn timed out');
 			void this.interrupt();
@@ -360,11 +471,8 @@ export class GrokChatSession implements ChatSession {
 		const turn = this.turn;
 		if (!turn || turn.grace) return;
 		turn.interrupted = true;
-		for (const [id, p] of this.pending) {
-			p.resolve(cancelled);
-			this.emit({type: 'permission-resolved', id, pending: this.pending.size - 1});
-		}
-		this.pending.clear();
+		this.console?.abort();
+		this.cancelPending('interrupted');
 		if (this.sessionId && this.conn) this.conn.notify('session/cancel', {sessionId: this.sessionId});
 		// Grok answers a cancel by ending the prompt; when it does not, it is stopped and the next message loads the session again.
 		turn.grace = setTimeout(() => {
@@ -397,34 +505,105 @@ export class GrokChatSession implements ChatSession {
 		await this.conn!.request('session/set_mode', {sessionId: this.sessionId, modeId});
 	}
 
+	// A new model for this chat: at once, or with the next message while it answers or is not running.
+	async setModel(model: string): Promise<void> {
+		this.wantedModel = model;
+		this.modelChanged = true;
+		if (this.state === 'idle' && this.conn && !this.conn.closed && !this.starting && this.sessionId !== undefined) await this.syncModel();
+	}
+
+	private async syncModel(): Promise<void> {
+		const model = this.wantedModel;
+		this.modelChanged = false;
+		if (model === undefined || model === this.model || !this.conn) return;
+		try {
+			await this.conn.request('session/set_model', {sessionId: this.sessionId, modelId: model});
+		} catch (err) {
+			this.wantedModel = this.model;
+			this.opts.log.warn('model not taken', {errClass: err instanceof Error ? err.name : typeof err});
+			throw new Error(`Grok did not take the model ${model}: ${this.opts.redact(err instanceof Error ? err.message : String(err))}`);
+		}
+		this.model = model;
+		this.ui({kind: 'session', sessionId: this.sessionId!, model});
+	}
+
+	private isClosed(): boolean {
+		return this.state === 'closed';
+	}
+
+	// --- yena's console
+
+	private async consoleCall(name: ConsoleTool, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
+		const turn = this.turn;
+		if (!turn || turn.interrupted || !this.consoleTools) return {content: [{type: 'text', text: 'The chat is not answering now.'}], isError: true};
+		this.consoleCalls++;
+		try {
+			return await this.consoleTools.call(name, args, signal);
+		} finally {
+			this.consoleCalls--;
+			if (this.turn) this.armSilence();
+		}
+	}
+
+	private confirmCommand(req: CommandConfirmRequest, signal: AbortSignal): Promise<boolean> {
+		if (signal.aborted || !this.turn || this.turn.interrupted) return Promise.resolve(false);
+		const key = commandKey(req);
+		// A question from a running command is always put to the user.
+		const question = req.question;
+		const alwaysOk = question === undefined && this.mode !== 'plan' && !neverAlways(key);
+		if (alwaysOk && this.approved.has(key)) {
+			this.emit({type: 'audit', entry: {outcome: 'always-allowed', toolName: 'Command', summary: clampChars(req.line, 200)}});
+			return Promise.resolve(true);
+		}
+		const seq = ++this.seq;
+		const request: ToolRequest = {
+			kind: 'tool',
+			id: `p${seq}-command`,
+			seq,
+			toolName: 'Command',
+			input: {command: req.line, ...(question !== undefined && {question})},
+			cwd: this.opts.cwd,
+			highlights: [],
+			defaultToNo: false,
+			always: alwaysOk ? {label: `Yes, always for "${sanitizeText(key, 120)}"`} : false,
+			oversize: false,
+		};
+		return new Promise(resolve => {
+			const onAbort = (): void => void this.answerPermission(request.id, {kind: 'cancel', cause: 'aborted'});
+			signal.addEventListener('abort', onAbort, {once: true});
+			this.ask(request, d => {
+				signal.removeEventListener('abort', onAbort);
+				resolve(d.kind === 'allow');
+				if (d.kind !== 'allow') return d.kind === 'deny' ? 'denied' : 'cancelled';
+				if (d.always !== true || !alwaysOk) return 'allowed';
+				this.approved.add(key);
+				return 'always-allowed';
+			});
+		});
+	}
+
+	// --- questions to the user
+
+	private ask(request: ToolRequest, settle: Pending['settle']): void {
+		this.pending.set(request.id, {request, settle});
+		this.emit({type: 'permission-requested', request, pending: this.pending.size});
+	}
+
+	private cancelPending(cause: 'interrupted' | 'closed'): void {
+		for (const [id, p] of [...this.pending]) {
+			this.pending.delete(id);
+			p.settle({kind: 'cancel', cause});
+			this.emit({type: 'permission-resolved', id, pending: this.pending.size});
+		}
+	}
+
 	answerPermission(id: string, decision: PermissionDecision): boolean {
 		const p = this.pending.get(id);
 		if (!p) return false;
 		this.pending.delete(id);
 		const summary = clampChars(String(p.request.input['command'] ?? p.request.path ?? p.request.input['file_path'] ?? ''), 200);
-		const audit = (outcome: 'allowed' | 'always-allowed' | 'denied' | 'cancelled') =>
-			this.emit({type: 'audit', entry: {outcome, toolName: p.request.toolName, summary}});
-		switch (decision.kind) {
-			case 'allow': {
-				const option = decision.always && p.allowAlways ? p.allowAlways : p.allowOnce;
-				if (option) {
-					p.resolve(selected(option));
-					audit(option === p.allowAlways ? 'always-allowed' : 'allowed');
-				} else {
-					p.resolve(cancelled);
-					audit('cancelled');
-				}
-				break;
-			}
-			case 'deny':
-				p.resolve(p.reject ? selected(p.reject) : cancelled);
-				audit('denied');
-				if (decision.stop) void this.interrupt();
-				break;
-			default:
-				p.resolve(cancelled);
-				audit('cancelled');
-		}
+		this.emit({type: 'audit', entry: {outcome: p.settle(decision), toolName: p.request.toolName, summary}});
+		if (decision.kind === 'deny' && decision.stop) void this.interrupt();
 		this.emit({type: 'permission-resolved', id, pending: this.pending.size});
 		return true;
 	}
@@ -434,6 +613,8 @@ export class GrokChatSession implements ChatSession {
 		if (this.proc) this.stop(this.proc);
 		this.conn?.end();
 		this.sessionId = undefined;
+		this.approved.clear();
+		this.fork = undefined;
 		this.model = undefined;
 		this.title = undefined;
 		this.plan = [];
@@ -550,7 +731,7 @@ export class GrokChatSession implements ChatSession {
 		if (!entry.shown) {
 			this.flushThought();
 			this.flushText(false);
-			const {name, input} = canonicalTool(call);
+			const {name, input} = canonicalTool(call, this.console?.entry.name);
 			entry.shown = true;
 			this.turn.stats.use(id, name, input);
 			this.ui({kind: 'tool-use', toolUseId: id, name, input, at: entry.startedAt});
@@ -606,6 +787,8 @@ export class GrokChatSession implements ChatSession {
 		const allowAlways = options.find(o => o.kind === 'allow_always');
 		const reject = options.find(o => o.kind === 'reject_once')?.optionId ?? options.find(o => o.kind === 'reject_always')?.optionId;
 		const request = this.toolRequest(call, allowAlways?.name);
+		// Yena's own console asks for itself, per command. The name is new at every start, so no other server has it.
+		if (allowOnce && consoleToolOf(call, this.console?.entry.name) !== undefined) return selected(allowOnce);
 		const summary = clampChars(String(request.input['command'] ?? request.path ?? request.input['__mcpTool'] ?? ''), 200);
 		if (this.opts.denyAll) {
 			this.emit({type: 'audit', entry: {outcome: 'denied-by-policy', toolName: request.toolName, summary}});
@@ -622,8 +805,18 @@ export class GrokChatSession implements ChatSession {
 			return selected(allowOnce);
 		}
 		return new Promise(resolve => {
-			this.pending.set(request.id, {request, resolve, ...(allowOnce && {allowOnce}), ...(allowAlways && {allowAlways: allowAlways.optionId}), ...(reject && {reject})});
-			this.emit({type: 'permission-requested', request, pending: this.pending.size});
+			this.ask(request, d => {
+				if (d.kind === 'allow') {
+					const always = d.always === true && allowAlways !== undefined;
+					const option = always ? allowAlways.optionId : allowOnce;
+					if (option !== undefined) {
+						resolve(selected(option));
+						return always ? 'always-allowed' : 'allowed';
+					}
+				}
+				resolve(d.kind === 'deny' && reject ? selected(reject) : cancelled);
+				return d.kind === 'deny' ? 'denied' : 'cancelled';
+			});
 		});
 	}
 

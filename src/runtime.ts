@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, chmodSync, lstatSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, chmodSync, lstatSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -8,7 +8,7 @@ import type {Logger} from '../../../src/api.js';
 import {hubDirFor} from './deps/md.js';
 import {loadProjectAccess, type ProjectAccessReader} from './deps/project.js';
 import type {RulesPolicy} from './deps/rules.js';
-import {configToml, isInside, sandboxToml, type PolicyInput} from './policy.js';
+import {bwrapArgs, configToml, isInside, PROFILE, sandboxToml, type PolicyInput} from './policy.js';
 import type {AgentProcess} from './session.js';
 
 export const MODULE_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -63,16 +63,25 @@ export function keyHome(): {home: string; grokHome: string; remove: () => void} 
 	return {home, grokHome: path.join(home, '.grok'), remove: () => rmSync(home, {recursive: true, force: true})};
 }
 
+// The console's MCP server is on the loopback interface, which no proxy reaches.
+const noProxy = (env: NodeJS.ProcessEnv): void => {
+	if (env['HTTPS_PROXY'] === undefined && env['HTTP_PROXY'] === undefined) return;
+	const list = (env['NO_PROXY'] ?? '').split(',').filter(Boolean);
+	if (!list.includes('127.0.0.1')) env['NO_PROXY'] = [...list, '127.0.0.1'].join(',');
+};
+
 const ENV_KEEP = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY'];
 
-export function buildEnv(base: NodeJS.ProcessEnv, home: string, grokHome: string, apiKey?: string): NodeJS.ProcessEnv {
+export function buildEnv(base: NodeJS.ProcessEnv, home: string, grokHome: string, opts: {apiKey?: string; profile?: string} = {}): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = {};
 	for (const k of ENV_KEEP) if (base[k] !== undefined) env[k] = base[k];
+	noProxy(env);
 	env['HOME'] = home;
 	env['GROK_HOME'] = grokHome;
 	env['GROK_DISABLE_AUTOUPDATER'] = '1';
 	env['RUST_LOG'] = 'off';
-	if (apiKey !== undefined) env['XAI_API_KEY'] = apiKey;
+	if (opts.profile !== undefined) env['GROK_SANDBOX'] = opts.profile;
+	if (opts.apiKey !== undefined) env['XAI_API_KEY'] = opts.apiKey;
 	return env;
 }
 
@@ -114,9 +123,11 @@ export async function gatherPolicy(env: PolicyEnv, opts: {readOnly?: boolean} = 
 // No rules module: no tool runs, so nothing is listed.
 export const TOOLS_OFF_INPUT: PolicyInput = {writable: [], readOnly: [], deny: [], askRead: [], askWrite: [], readOnlyChat: true, toolsOff: true};
 
+// Whole at every moment: another chat may be starting and reading the file.
 const writePrivate = (file: string, text: string): void => {
-	writeFileSync(file, text, {mode: 0o600});
-	chmodSync(file, 0o600);
+	const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+	writeFileSync(tmp, text, {mode: 0o600, flag: 'wx'});
+	renameSync(tmp, file);
 };
 
 // Writes grok's config and sandbox profile into its home; done before every start, so a change of the isolated
@@ -129,11 +140,54 @@ export function writeGrokConfig(grokHome: string, input: PolicyInput): void {
 
 export const editableIn = (roots: readonly string[]) => (p: string): boolean => isInside(p, roots);
 
-export type SpawnSpec = {binary: string; cwd: string; env: NodeJS.ProcessEnv; model?: string};
+export type SpawnSpec = {binary: string; cwd: string; env: NodeJS.ProcessEnv; model?: string; mounts?: string[]};
 
 export function spawnAgent(spec: SpawnSpec): AgentProcess {
 	const args = ['agent', ...(spec.model ? ['--model', spec.model] : []), 'stdio'];
-	return spawn(spec.binary, args, {cwd: spec.cwd, env: spec.env, stdio: ['pipe', 'pipe', 'pipe']}) as unknown as AgentProcess;
+	const [cmd, all] = spec.mounts ? ['bwrap', [...spec.mounts, '--', spec.binary, ...args]] : [spec.binary, args];
+	return spawn(cmd, all, {cwd: spec.cwd, env: spec.env, stdio: ['pipe', 'pipe', 'pipe']}) as unknown as AgentProcess;
+}
+
+// Why grok's sandbox does not hold here, or undefined when it does. Grok goes on without it and tells only its event
+// log, so grok is started with the chat's policy and nothing to do, and the log is read.
+export async function sandboxProblem(binary: string, base: NodeJS.ProcessEnv, input: PolicyInput, timeoutMs = 15_000): Promise<string | undefined> {
+	const home = keyHome();
+	try {
+		writeGrokConfig(home.grokHome, input);
+		const env = buildEnv(base, home.home, home.grokHome, {profile: PROFILE});
+		const proc = spawnAgent({binary, cwd: home.home, env, ...(process.platform === 'linux' && {mounts: bwrapArgs(input)})});
+		const failed = await new Promise<string | undefined>(resolve => {
+			const timer = setTimeout(() => {
+				proc.kill('SIGKILL');
+				resolve(undefined);
+			}, timeoutMs);
+			proc.once('error', err => {
+				clearTimeout(timer);
+				resolve((err as NodeJS.ErrnoException).code === 'ENOENT' ? 'bubblewrap is not installed' : err.name);
+			});
+			proc.once('exit', () => {
+				clearTimeout(timer);
+				resolve(undefined);
+			});
+			proc.stdin.on('error', () => undefined);
+			proc.stdin.end();
+			proc.stdout.resume();
+			proc.stderr.resume();
+		});
+		if (failed !== undefined) return failed;
+		const log = path.join(home.grokHome, 'sandbox-events.jsonl');
+		return existsSync(log) ? sandboxEvent(readFileSync(log, 'utf8')) : 'Grok did not apply its profile';
+	} catch {
+		return process.platform === 'linux' ? 'bubblewrap or Grok did not start' : 'Grok did not start';
+	} finally {
+		home.remove();
+	}
+}
+
+export function sandboxEvent(log: string): string | undefined {
+	const last = JSON.parse(log.trim().split('\n').at(-1) ?? '') as {enforced?: unknown; error?: unknown};
+	if (last.enforced === true) return undefined;
+	return typeof last.error === 'string' ? last.error.slice(0, 200) : 'it was not applied';
 }
 
 export const isInstalled = (paths: Paths): boolean => existsSync(paths.binary);

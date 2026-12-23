@@ -2,6 +2,7 @@ export {
 	BASH_REVIEW_MAX,
 	checkImages,
 	clampChars,
+	CONSOLE_SERVER_NAME,
 	IMAGE_LIMITS,
 	imageTypeOf,
 	diffLines,

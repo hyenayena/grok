@@ -15,6 +15,7 @@ export const isModelId = (v: unknown): v is string => typeof v === 'string' && M
 
 const MAX_LINE_TEXT = 200_000;
 const MAX_TITLE = 80;
+export const NOT_IN_RECORD = 'That message is not in the record of the chat';
 
 type Entry =
 	| {t: number; role: 'user'; text: string; uuid: string}
@@ -78,6 +79,22 @@ export class Store {
 
 	rename(id: string, title: string): void {
 		this.append(id, {t: Date.now(), role: 'title', text: title.slice(0, MAX_TITLE)});
+	}
+
+	// The record of a copy of a chat: all of it, or up to the end of the turn that prompt `until` began.
+	fork(source: string, id: string, until?: string): void {
+		const all = this.entries(source);
+		let end = all.length;
+		if (until !== undefined) {
+			const at = all.findIndex(e => e.role === 'user' && e.uuid === until);
+			if (at < 0) throw new Error(NOT_IN_RECORD);
+			const next = all.findIndex((e, i) => i > at && e.role === 'user');
+			if (next >= 0) end = next;
+		}
+		const named = all.slice(end).filter(e => e.role === 'title').at(-1);
+		const kept: Entry[] = [...all.slice(0, end), ...(named ? [named] : [])];
+		mkdirSync(this.historyDir, {recursive: true, mode: 0o700});
+		writeFileSync(this.file(id), kept.map(e => `${JSON.stringify(e)}\n`).join(''), {mode: 0o600});
 	}
 
 	private entries(id: string): Entry[] {

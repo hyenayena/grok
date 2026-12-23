@@ -1,6 +1,6 @@
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import type {Logger} from '../../../src/api.js';
+import type {CommandBridge, CommandRunRequest, CommandRunStatus, Logger} from '../../../src/api.js';
 import type {AgentProcess} from '../src/session.js';
 
 export const noopLog: Logger = {
@@ -28,12 +28,13 @@ export class FakeAgent {
 	handlers: Record<string, (params: any, msg: Msg) => unknown> = {
 		initialize: () => ({protocolVersion: 1, agentCapabilities: {loadSession: true}, authMethods: []}),
 		authenticate: () => ({}),
-		'session/new': () => ({sessionId: 'sess-1', modes: {currentModeId: 'default', availableModes: [{id: 'default'}, {id: 'plan'}]}, configOptions: [{id: 'model', currentValue: 'grok-4.6'}]}),
+		'session/new': () => ({sessionId: this.id, modes: {currentModeId: 'default', availableModes: [{id: 'default'}, {id: 'plan'}]}, configOptions: [{id: 'model', currentValue: 'grok-4.6'}]}),
 		'session/load': () => ({}),
 		'session/set_mode': () => ({}),
+		'session/set_model': () => ({}),
 	};
 
-	constructor() {
+	constructor(readonly id = 'sess-1') {
 		this.stdin.setEncoding('utf8');
 		this.stdin.on('data', (chunk: string) => {
 			this.buffer += chunk;
@@ -97,7 +98,7 @@ export class FakeAgent {
 		this.send({id, result});
 	}
 
-	update(update: Record<string, unknown>, sessionId = 'sess-1'): void {
+	update(update: Record<string, unknown>, sessionId = this.id): void {
 		this.send({method: 'session/update', params: {sessionId, update}});
 	}
 
@@ -116,3 +117,34 @@ export class FakeAgent {
 }
 
 export const tick = (ms = 0): Promise<void> => new Promise(r => setTimeout(r, ms));
+
+// Yena's console with a few commands; `run` answers a line. A line that starts with "ask" needs the user.
+export const fakeBridge = (run: (req: CommandRunRequest) => {status: CommandRunStatus; output: string}): CommandBridge => ({
+	list: () => [{name: 'project', usage: 'project', policy: 'safe', description: 'Projects', aliases: [], subcommands: []}] as unknown as ReturnType<CommandBridge['list']>,
+	run: async req => {
+		if (req.line.startsWith('ask')) {
+			const [, command, subcommand] = req.line.split(' ');
+			const ok = await req.confirm!({line: req.line, command: command!, ...(subcommand && {subcommand}), caller: req.caller});
+			if (!ok) return {status: req.signal?.aborted ? 'aborted' : 'declined', output: '', truncated: false, ms: 1};
+		}
+		return {...run(req), truncated: false, ms: 1};
+	},
+});
+
+type Entry = {url: string; headers: {name: string; value: string}[]};
+
+// One MCP request, as the CLI sends it.
+export async function mcp(entry: Entry, method: string, params: unknown, opts: {id?: number | null; signal?: AbortSignal} = {}): Promise<any> {
+	const id = opts.id === undefined ? 1 : opts.id;
+	const res = await fetch(entry.url, {
+		method: 'POST',
+		headers: {'content-type': 'application/json', accept: 'application/json, text/event-stream', ...Object.fromEntries(entry.headers.map(h => [h.name, h.value]))},
+		body: JSON.stringify({jsonrpc: '2.0', ...(id !== null && {id}), method, params}),
+		...(opts.signal && {signal: opts.signal}),
+	});
+	const text = await res.text();
+	if (id === null) return undefined;
+	if (!res.headers.get('content-type')?.includes('event-stream')) return JSON.parse(text);
+	const data = text.split('\n').find(l => l.startsWith('data: '))!.slice(6);
+	return {...JSON.parse(data), comments: text.split('\n').filter(l => l.startsWith(':')).length};
+}

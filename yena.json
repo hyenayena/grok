@@ -1,6 +1,6 @@
 {
 	"name": "grok",
-	"version": "0.1.4",
+	"version": "0.1.5",
 	"category": "integration",
 	"description": "Grok Build integration",
 	"runtime": "node",
@@ -11,6 +11,10 @@
 		"xai-key": "read"
 	},
 	"dependencies": {
+		"core": {
+			"source": "core",
+			"version": "^0.23.38"
+		},
 		"chat": {
 			"source": "chat",
 			"version": "^0.7.54"

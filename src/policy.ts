@@ -1,4 +1,4 @@
-import {existsSync, lstatSync} from 'node:fs';
+import {existsSync, lstatSync, statSync} from 'node:fs';
 import path from 'node:path';
 
 // What grok may touch, written into its own config before every start. The kernel sandbox (Landlock and bwrap, a
@@ -6,6 +6,8 @@ import path from 'node:path';
 // earlier, with a reason the model sees.
 
 export const PROFILE = 'yena';
+// The same with nothing writable, for a one-shot ask that runs beside the chats.
+export const ASK_PROFILE = 'yena-ask';
 
 export type PolicyInput = {
 	// Folders grok may write: the isolated projects, their docs and stages.
@@ -17,6 +19,8 @@ export type PolicyInput = {
 	askRead: string[];
 	askWrite: string[];
 	readOnlyChat?: boolean;
+	// The shell tool: off when grok's sandbox cannot start here.
+	shell?: boolean;
 	// No rules module: every tool is refused.
 	toolsOff?: boolean;
 };
@@ -42,6 +46,14 @@ export function literal(p: string): string | undefined {
 	return q;
 }
 
+const isDir = (p: string): boolean => {
+	try {
+		return statSync(p).isDirectory();
+	} catch {
+		return false;
+	}
+};
+
 const uniq = (list: (string | undefined)[]): string[] => [...new Set(list.filter((p): p is string => p !== undefined))].sort();
 
 const toml = (s: string): string => JSON.stringify(s);
@@ -49,17 +61,18 @@ const list = (items: string[]): string => `[${items.map(toml).join(', ')}]`;
 
 export function sandboxToml(input: PolicyInput): string {
 	const deny = uniq(input.deny.map(literal));
-	const readOnly = uniq(input.readOnly.map(literal));
-	const writable = input.readOnlyChat ? [] : uniq(input.writable.map(literal)).filter(p => !deny.some(d => p === d || p.startsWith(`${d}/`)));
-	return [
-		'# Written by yena before every start of grok; changes here are lost.',
-		`[profiles.${PROFILE}]`,
+	// Grok gives up its whole sandbox over a file in these two lists; read-only files are left to the mounts (bwrapArgs).
+	const readOnly = uniq(input.readOnly.map(literal)).filter(isDir);
+	const writable = input.readOnlyChat ? [] : uniq(input.writable.map(literal)).filter(p => isDir(p) && !deny.some(d => p === d || p.startsWith(`${d}/`)));
+	const profile = (name: string, write: string[]): string[] => [
+		`[profiles.${name}]`,
 		'extends = "read-only"',
-		`read_write = ${list(writable)}`,
+		`read_write = ${list(write)}`,
 		`read_only = ${list(readOnly)}`,
 		`deny = ${list(deny)}`,
 		'',
-	].join('\n');
+	];
+	return ['# Written by yena before every start of grok; changes here are lost.', ...profile(PROFILE, writable), ...profile(ASK_PROFILE, [])].join('\n');
 }
 
 const ruleSafe = (p: string): boolean => path.isAbsolute(p) && !/[()\n\0]/.test(p);
@@ -69,11 +82,12 @@ const rulesFor = (tool: string, paths: string[]): string[] =>
 
 // A bare `*` rule matches every tool, the read-only ones included (deny wins over grok's own auto-approvals).
 export const ALL_TOOLS = '*';
+export const SHELL_TOOL = 'Bash(*)';
 
 export function configToml(input: PolicyInput): string {
 	const deny = input.toolsOff
 		? [ALL_TOOLS]
-		: [...rulesFor('Read', input.deny), ...rulesFor('Edit', input.deny), ...rulesFor('Edit', input.readOnly)];
+		: [...rulesFor('Read', input.deny), ...rulesFor('Edit', input.deny), ...rulesFor('Edit', input.readOnly), ...(input.shell === false ? [SHELL_TOOL] : [])];
 	const ask = input.toolsOff ? [] : [...rulesFor('Read', input.askRead), ...rulesFor('Edit', input.askWrite)];
 	return [
 		'# Written by yena before every start of grok; changes here are lost.',
@@ -99,6 +113,20 @@ export function configToml(input: PolicyInput): string {
 		`ask = ${list(ask)}`,
 		'',
 	].join('\n');
+}
+
+// The mounts grok starts in, on Linux. Its Landlock sandbox opens /dev/tty and, in a process with no terminal (yena's
+// service), fails and leaves grok running with no sandbox at all: here that name is /dev/null. Landlock also cannot take
+// anything back inside a folder it opened, so read-only paths are mounted so and denied ones are masked: an empty
+// folder, an empty file.
+export function bwrapArgs(input: Pick<PolicyInput, 'deny' | 'readOnly'>): string[] {
+	const args = ['--dev-bind', '/', '/', '--dev-bind', '/dev/null', '/dev/tty', '--die-with-parent'];
+	for (const r of uniq(input.readOnly.map(literal))) args.push('--ro-bind', r, r);
+	for (const d of uniq(input.deny.map(literal))) {
+		if (isDir(d)) args.push('--tmpfs', d, '--remount-ro', d);
+		else args.push('--ro-bind', '/dev/null', d);
+	}
+	return args;
 }
 
 export const isInside = (p: string, dirs: readonly string[]): boolean => {

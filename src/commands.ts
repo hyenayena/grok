@@ -1,7 +1,7 @@
 import {spawnSync} from 'node:child_process';
 import type {Command, CommandContext, Credentials, Logger} from '../../../src/api.js';
 import {findApiKey} from './credentials.js';
-import type {Hub} from './provider.js';
+import {openSessions, type Hub} from './provider.js';
 import {buildEnv, ensurePrivateDir, isInstalled, loginPresent, runtimeVersion, type Paths} from './runtime.js';
 import {isModelId, type Store} from './store.js';
 
@@ -12,7 +12,7 @@ const NOT_INSTALLED = 'Grok Build is not installed. Run modules/grok/bin/install
 export function createGrokCommand(deps: CommandDeps): Command {
 	const {paths, store, log, hub} = deps;
 
-	const busy = (): boolean => hub.asking !== undefined || (hub.open !== undefined && hub.open.session.state !== 'closed');
+	const busy = (): boolean => hub.asking !== undefined || hub.opening.size > 0 || openSessions(hub).length > 0;
 
 	// Grok's own sign-in, in the terminal: a device code, since the container has no browser.
 	const runGrok = async (args: string[], ctx: CommandContext, what: string): Promise<boolean> => {
@@ -50,6 +50,17 @@ export function createGrokCommand(deps: CommandDeps): Command {
 		);
 	};
 
+	const switchOpen = async (model: string, ctx: CommandContext): Promise<void> => {
+		const open = openSessions(hub);
+		const failed: string[] = [];
+		for (const session of open) {
+			await session.setModel(model).catch((err: unknown) => failed.push(err instanceof Error ? err.message : String(err)));
+		}
+		const done = open.length - failed.length;
+		if (done > 0) ctx.print(done === 1 ? 'The open chat uses it too.' : `The ${done} open chats use it too.`);
+		if (failed.length > 0) throw new Error([...new Set(failed)].join('\n'));
+	};
+
 	return {
 		name: 'grok',
 		description: 'Grok Build: sign-in, model and status (chats open with chat new --provider grok)',
@@ -63,7 +74,7 @@ export function createGrokCommand(deps: CommandDeps): Command {
 			{
 				name: 'model',
 				usage: 'grok model [model]',
-				description: 'Show or set the model of new chats',
+				description: 'Show or set the model of the chats, open ones included',
 				agent: 'confirm',
 				args: [{name: 'model', description: 'A Grok model id (grok models lists them), or default', optional: true}],
 			},
@@ -101,6 +112,8 @@ export function createGrokCommand(deps: CommandDeps): Command {
 					else if (isModelId(value)) store.update({chatModel: value});
 					else throw new Error(`Not a model id: "${String(value).slice(0, 64)}"`);
 					ctx.print(`New chats use ${value === 'default' ? "Grok's default model" : value}.`);
+					// The default model has no name to switch to, so open chats keep theirs.
+					if (value !== 'default') await switchOpen(value, ctx);
 					return;
 				}
 				default:

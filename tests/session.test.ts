@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {ChatEvent} from '../src/deps/chat.js';
 import {GrokChatSession, type GrokSessionOptions} from '../src/session.js';
-import {FakeAgent, noopLog, tick} from './helpers.js';
+import {FakeAgent, fakeBridge, mcp, noopLog, tick} from './helpers.js';
 
 const make = (agent: FakeAgent, extra: Partial<GrokSessionOptions> = {}) => {
 	const events: ChatEvent[] = [];
@@ -316,5 +316,147 @@ test('pictures go before the text of their message', async () => {
 	session.send('what is [Image #1]', {images: [{mediaType: 'image/png', data}]});
 	await turnEnd(events);
 	assert.deepEqual(prompt, [{type: 'image', mimeType: 'image/png', data}, {type: 'text', text: 'what is [Image #1]'}]);
+	session.close();
+});
+
+// A turn in which the model runs one console command, as the real CLI reports it.
+const consoleTurn = (agent: FakeAgent, command: string) => async (_params: unknown, msg: {id?: number | string}): Promise<void> => {
+	const [entry] = agent.received.find(m => m.method === 'session/new')!.params.mcpServers;
+	const name: string = entry.name;
+	agent.update({sessionUpdate: 'tool_call', toolCallId: 'c1', title: 'use_tool', status: 'pending', rawInput: {tool_name: `${name}__run_command`, tool_input: {command}}});
+	const {result} = await mcp(entry, 'tools/call', {name: 'run_command', arguments: {command}}).catch(() => ({result: {content: [{text: 'gone'}]}}));
+	const text = result.content[0].text;
+	agent.update({sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', rawOutput: {type: 'MCP', output: {OkayOutput: text}}});
+	agent.reply(msg.id!, {stopReason: 'end_turn'});
+};
+
+const startTurn = (agent: FakeAgent, command: string): void => {
+	agent.handlers['session/prompt'] = (p, msg) => void consoleTurn(agent, command)(p, msg);
+};
+
+const shownTools = (events: ChatEvent[]) => events.flatMap(e => (e.type === 'ui' && (e.event.kind === 'tool-use' || e.event.kind === 'tool-result') ? [e.event] : []));
+
+test('a console command: shown under its name with its line, run, its output given back', async () => {
+	const agent = new FakeAgent();
+	const {session, events} = make(agent, {commandBridge: fakeBridge(req => ({status: 'ok', output: `ran ${req.line} for ${req.caller}`}))});
+	startTurn(agent, 'project list');
+	session.send('go');
+	await turnEnd(events);
+	const [use, result] = shownTools(events);
+	assert.ok(use?.kind === 'tool-use' && use.name === 'mcp__yena__run_command');
+	assert.deepEqual(use.input, {command: 'project list'});
+	assert.ok(result?.kind === 'tool-result' && result.text === 'ran project list for yena');
+	assert.ok(!events.some(e => e.type === 'permission-requested'));
+	session.close();
+});
+
+test('a command that needs the user waits past the silence limit; "always" holds for the chat', async () => {
+	const agent = new FakeAgent();
+	const {session, events} = make(agent, {silenceMs: 30, commandBridge: fakeBridge(() => ({status: 'ok', output: 'done'}))});
+	startTurn(agent, 'ask project new');
+	session.send('go');
+	while (session.pendingPermissions.length === 0) await tick(2);
+	const req = session.pendingPermissions[0]!;
+	assert.ok(req.kind === 'tool' && req.toolName === 'Command');
+	assert.deepEqual(req.input, {command: 'ask project new'});
+	assert.deepEqual(req.always, {label: 'Yes, always for "project new"'});
+	await tick(100);
+	assert.equal(session.state, 'running', 'waiting for the user is not silence');
+	session.answerPermission(req.id, {kind: 'allow', always: true});
+	assert.equal((await turnEnd(events)).outcome, 'ok');
+	events.length = 0;
+	session.send('again');
+	assert.equal((await turnEnd(events)).outcome, 'ok');
+	assert.ok(!events.some(e => e.type === 'permission-requested'));
+	assert.ok(events.some(e => e.type === 'audit' && e.entry.outcome === 'always-allowed'));
+	session.close();
+});
+
+test('a refused command and one asked every time', async () => {
+	const agent = new FakeAgent();
+	const {session, events} = make(agent, {commandBridge: fakeBridge(() => assert.fail('it does not run'))});
+	startTurn(agent, 'ask chat send');
+	session.send('go');
+	while (session.pendingPermissions.length === 0) await tick(2);
+	const req = session.pendingPermissions[0]!;
+	assert.ok(req.kind === 'tool' && req.always === false);
+	session.answerPermission(req.id, {kind: 'deny'});
+	await turnEnd(events);
+	const result = shownTools(events).at(-1);
+	assert.ok(result?.kind === 'tool-result' && result.text === 'Command declined');
+	session.close();
+});
+
+test('an interrupt takes back the question of a console command and ends the command', async () => {
+	const agent = new FakeAgent();
+	const {session, events} = make(agent, {commandBridge: fakeBridge(() => assert.fail('it does not run'))});
+	startTurn(agent, 'ask project new');
+	session.send('go');
+	while (session.pendingPermissions.length === 0) await tick(2);
+	await session.interrupt();
+	assert.equal(session.pendingPermissions.length, 0);
+	assert.equal((await turnEnd(events)).outcome, 'interrupted');
+	const [entry] = agent.received.find(m => m.method === 'session/new')!.params.mcpServers;
+	const late = await mcp(entry, 'tools/call', {name: 'run_command', arguments: {command: 'x'}});
+	assert.equal(late.result.isError, true, 'no command runs between turns');
+	session.close();
+	await assert.rejects(mcp(entry, 'ping', {}));
+});
+
+test('a chat that refuses every tool has no console', async () => {
+	const agent = new FakeAgent();
+	const {session} = make(agent, {denyAll: true, commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))});
+	await session.start();
+	assert.deepEqual(agent.received[2]!.params.mcpServers, []);
+	session.close();
+});
+
+test('a model set while the chat answers comes with the next message', async () => {
+	const agent = new FakeAgent();
+	let promptId: number | string | undefined;
+	agent.handlers['session/prompt'] = (_p, msg) => void (promptId = msg.id);
+	const {session, events} = make(agent);
+	session.send('one');
+	while (promptId === undefined) await tick(2);
+	await session.setModel('model-x');
+	assert.ok(!agent.received.some(m => m.method === 'session/set_model'));
+	agent.reply(promptId, {stopReason: 'end_turn'});
+	await turnEnd(events);
+	agent.handlers['session/prompt'] = () => ({stopReason: 'end_turn'});
+	events.length = 0;
+	session.send('two');
+	await turnEnd(events);
+	assert.deepEqual(agent.received.slice(-2).map(m => m.method), ['session/set_model', 'session/prompt']);
+	assert.equal(session.model, 'model-x');
+	session.close();
+});
+
+test("grok's own question about a console tool is answered for the user; one about another server's is not", async () => {
+	const agent = new FakeAgent();
+	const answers: unknown[] = [];
+	agent.handlers['session/prompt'] = (_p, msg) => {
+		void (async () => {
+			const name = agent.received.find(m => m.method === 'session/new')!.params.mcpServers[0].name;
+			for (const tool of [`${name}__run_command`, 'yena__run_command']) {
+				const r = await agent.ask('session/request_permission', {
+					sessionId: 'sess-1',
+					toolCall: {toolCallId: tool, title: tool, kind: 'other', rawInput: {variant: 'UseTool', tool_name: tool, tool_input: {command: 'x'}}},
+					options: [
+						{optionId: 'once', name: 'allow once', kind: 'allow_once'},
+						{optionId: 'no', name: 'reject once', kind: 'reject_once'},
+					],
+				});
+				answers.push(r.result.outcome.optionId);
+			}
+			agent.reply(msg.id!, {stopReason: 'end_turn'});
+		})();
+	};
+	const {session, events} = make(agent, {commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))});
+	session.send('go');
+	while (session.pendingPermissions.length === 0) await tick(2);
+	assert.deepEqual(answers, ['once']);
+	session.answerPermission(session.pendingPermissions[0]!.id, {kind: 'deny'});
+	await turnEnd(events);
+	assert.deepEqual(answers, ['once', 'no']);
 	session.close();
 });

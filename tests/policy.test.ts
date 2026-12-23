@@ -3,7 +3,7 @@ import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import {configToml, isInside, literal, sandboxToml, type PolicyInput} from '../src/policy.js';
+import {bwrapArgs, configToml, isInside, literal, sandboxToml, type PolicyInput} from '../src/policy.js';
 
 const dir = () => mkdtempSync(path.join(tmpdir(), 'grok-policy-'));
 
@@ -22,16 +22,17 @@ test('the sandbox lists only existing literal paths; a glob path falls back to i
 	mkdirSync(path.join(root, 'secret'));
 	mkdirSync(path.join(root, 'zone', 'odd[1]'), {recursive: true});
 	writeFileSync(path.join(root, 'proj', '.yenarules'), '');
+	mkdirSync(path.join(root, 'proj', 'fixed'));
 	const toml = sandboxToml(
 		input(root, {
 			writable: [path.join(root, 'proj'), path.join(root, 'gone')],
-			readOnly: [path.join(root, 'proj', '.yenarules')],
+			readOnly: [path.join(root, 'proj', '.yenarules'), path.join(root, 'proj', 'fixed')],
 			deny: [path.join(root, 'secret'), path.join(root, 'zone', 'odd[1]', 'x'), 'relative/path'],
 		}),
 	);
 	assert.match(toml, /\[profiles\.yena\]\nextends = "read-only"/);
 	assert.ok(toml.includes(`read_write = [${JSON.stringify(path.join(root, 'proj'))}]`));
-	assert.ok(toml.includes(`read_only = [${JSON.stringify(path.join(root, 'proj', '.yenarules'))}]`));
+	assert.ok(toml.includes(`read_only = [${JSON.stringify(path.join(root, 'proj', 'fixed'))}]`), 'grok drops its sandbox over a file here');
 	assert.ok(toml.includes(JSON.stringify(path.join(root, 'secret'))));
 	assert.ok(toml.includes(JSON.stringify(path.join(root, 'zone'))), 'the glob path is covered by its parent');
 	assert.ok(!toml.includes('gone') && !toml.includes('relative'));
@@ -63,4 +64,16 @@ test('literal and isInside', () => {
 	assert.equal(isInside('/w/p/a.ts', ['/w/p']), true);
 	assert.equal(isInside('/w/pp/a.ts', ['/w/p']), false);
 	assert.equal(isInside('/w/p/../q/a.ts', ['/w/p']), false);
+});
+
+test('the mounts mask what is denied: a folder is empty, a file too, a missing path is left out', () => {
+	const root = dir();
+	mkdirSync(path.join(root, 'secret'));
+	writeFileSync(path.join(root, 'state.json'), '{}');
+	writeFileSync(path.join(root, 'rules'), '');
+	const line = bwrapArgs({deny: [path.join(root, 'secret'), path.join(root, 'state.json'), path.join(root, 'gone')], readOnly: [path.join(root, 'rules')]}).join(' ');
+	assert.ok(line.includes(`--ro-bind ${root}/rules ${root}/rules`));
+	assert.ok(line.includes(`--tmpfs ${root}/secret --remount-ro ${root}/secret`));
+	assert.ok(line.includes(`--ro-bind /dev/null ${root}/state.json`));
+	assert.ok(!line.includes('gone'));
 });

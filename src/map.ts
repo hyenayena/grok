@@ -1,4 +1,5 @@
-import type {PlanItem} from './deps/chat.js';
+import {isConsoleTool, type ConsoleTool} from './console.js';
+import {CONSOLE_SERVER_NAME, type PlanItem} from './deps/chat.js';
 
 // Grok's ACP shapes, read loosely: a field that is not what we expect is left out, never trusted.
 
@@ -71,10 +72,21 @@ export function diffOf(call: ToolCall): Diff | undefined {
 
 export type Canonical = {name: string; input: Record<string, unknown>};
 
+// The tool of yena's console this call runs: grok calls every MCP tool through use_tool, as <server>__<tool>.
+export function consoleToolOf(call: ToolCall, server: string | undefined): ConsoleTool | undefined {
+	if (server === undefined || !isRecord(call.rawInput)) return undefined;
+	const name = str(call.rawInput['tool_name']) ?? '';
+	if (!name.startsWith(`${server}__`)) return undefined;
+	const tool = name.slice(server.length + 2);
+	return isConsoleTool(tool) ? tool : undefined;
+}
+
 // The chat draws Claude Code's tool names (file cards for Edit and Write, folded reads, the command box), so grok's
 // calls are shown under the closest of them; the rest keep their title.
-export function canonicalTool(call: ToolCall): Canonical {
+export function canonicalTool(call: ToolCall, server?: string): Canonical {
 	const raw = call.rawInput;
+	const tool = consoleToolOf(call, server);
+	if (tool !== undefined) return {name: `mcp__${CONSOLE_SERVER_NAME}__${tool}`, input: isRecord(raw) && isRecord(raw['tool_input']) ? raw['tool_input'] : {}};
 	const path = pick(raw, 'file_path', 'target_file', 'path', 'filePath') ?? call.locations[0];
 	switch (call.kind) {
 		case 'execute': {
@@ -131,7 +143,9 @@ export function toolResultText(call: ToolCall): string {
 		if (typeof out === 'string') parts.push(out);
 		else if (isRecord(out) && typeof out['output'] === 'string') parts.push(out['output']);
 		else if (isRecord(out) && typeof out['stdout'] === 'string') parts.push(out['stdout']);
-		else parts.push(JSON.stringify(out) ?? '');
+		else if (isRecord(out) && out['type'] === 'MCP' && isRecord(out['output']) && typeof Object.values(out['output'])[0] === 'string') {
+			parts.push(Object.values(out['output'])[0] as string);
+		} else parts.push(JSON.stringify(out) ?? '');
 	}
 	const text = parts.join('\n');
 	return text.length > MAX_TOOL_TEXT ? `${text.slice(0, MAX_TOOL_TEXT)}\n[output cut at 64 KiB]` : text;
@@ -211,4 +225,10 @@ export function readModes(result: unknown): string[] {
 	const list = result['modes']['availableModes'];
 	if (!Array.isArray(list)) return [];
 	return list.flatMap(m => (isRecord(m) && typeof m['id'] === 'string' ? [m['id']] : []));
+}
+
+// File lists of grok's rewind answers: paths, or records with one.
+export function readPaths(v: unknown): string[] {
+	if (!Array.isArray(v)) return [];
+	return v.flatMap(f => (typeof f === 'string' ? [f] : isRecord(f) ? [str(f['path']) ?? str(f['file_path']) ?? ''] : [])).filter(p => p !== '');
 }

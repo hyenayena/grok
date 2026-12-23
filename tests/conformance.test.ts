@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import {statSync} from 'node:fs';
 import path from 'node:path';
 import {after, test} from 'node:test';
-import {configToml, literal, sandboxToml} from '../src/policy.js';
+import {bwrapArgs, configToml, literal, sandboxToml} from '../src/policy.js';
 import {gatherPolicy, resolvePaths} from '../src/runtime.js';
 import {loadRulesKit, loadRulesPolicy, type PathPolicy, type PolicyRequest, type Verdict} from '../src/deps/rules.js';
 import {noopLog} from './helpers.js';
@@ -63,13 +64,14 @@ test('the sandbox profile denies every existing denied path and keeps read-only 
 	const profile = sandboxToml(input);
 	const deny = listOf(profile, 'deny');
 	const readOnly = listOf(profile, 'read_only');
+	const mounts = bwrapArgs(input).join(' ');
 	for (const p of seen.policy!.deny) {
 		const lit = literal(p);
 		if (lit !== undefined) assert.ok(deny.includes(lit), p);
 	}
 	for (const p of seen.policy!.readOnly) {
 		const lit = literal(p);
-		if (lit !== undefined) assert.ok(readOnly.includes(lit), p);
+		if (lit !== undefined) assert.ok(statSync(lit).isDirectory() ? readOnly.includes(lit) : mounts.includes(`--ro-bind ${lit} ${lit}`), p);
 	}
 	for (const name of ['claude', 'serve', 'gemini']) assert.ok(deny.some(d => path.basename(d).startsWith(`yena-${name}-`)), name);
 	assert.deepEqual(listOf(profile, 'read_write'), [fx.paths.writable]);

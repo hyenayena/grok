@@ -4,14 +4,16 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import type {CredentialAccount, Credentials} from '../../../src/api.js';
-import {createGrokProvider, type Hub} from '../src/provider.js';
-import {resolvePaths} from '../src/runtime.js';
+import {createGrokProvider, createHub, MAX_OPEN, MAX_WORKING} from '../src/provider.js';
+import {resolvePaths, sandboxEvent, type SpawnSpec} from '../src/runtime.js';
+import type {OpenedChat} from '../src/deps/chat.js';
 import {Store} from '../src/store.js';
-import {FakeAgent, noopLog} from './helpers.js';
+import {createGrokCommand} from '../src/commands.js';
+import {FakeAgent, fakeBridge, noopLog, tick} from './helpers.js';
 
 const KEY = 'xai-' + 'K3y'.repeat(10);
 
-const setup = (opts: {login?: boolean; key?: boolean; noRules?: boolean; onPrompt?: (agent: FakeAgent) => void} = {}) => {
+const setup = (opts: {login?: boolean; key?: boolean; noRules?: boolean; problem?: string; onPrompt?: (agent: FakeAgent) => void; onAgent?: (agent: FakeAgent) => void} = {}) => {
 	const root = mkdtempSync(path.join(tmpdir(), 'grok-provider-'));
 	const moduleDir = path.join(root, 'modules', 'grok');
 	mkdirSync(path.join(moduleDir, '.runtime'), {recursive: true});
@@ -35,8 +37,8 @@ const setup = (opts: {login?: boolean; key?: boolean; noRules?: boolean; onPromp
 	};
 	const store = new Store(paths.stateFile, paths.historyDir);
 	const agents: FakeAgent[] = [];
-	const spawns: {env: NodeJS.ProcessEnv; model?: string}[] = [];
-	const hub: Hub = {open: undefined, asking: undefined};
+	const spawns: SpawnSpec[] = [];
+	const hub = createHub();
 	const provider = createGrokProvider(
 		{
 			paths,
@@ -44,10 +46,12 @@ const setup = (opts: {login?: boolean; key?: boolean; noRules?: boolean; onPromp
 			log: noopLog,
 			credentials,
 			env: {PATH: '/bin', ANTHROPIC_API_KEY: 'sk-ant-secret'},
+			sandboxProblem: async () => opts.problem,
 			...(opts.noRules && {rules: async () => undefined}),
 			spawn: spec => {
-				spawns.push({env: spec.env, ...(spec.model && {model: spec.model})});
-				const agent = new FakeAgent();
+				spawns.push(spec);
+				const agent = new FakeAgent(`sess-${agents.length + 1}`);
+				opts.onAgent?.(agent);
 				agent.handlers['session/prompt'] = (_p, msg) => {
 					opts.onPrompt?.(agent);
 					agent.update({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: `answer to ${_p.prompt.at(-1).text}`}});
@@ -79,7 +83,7 @@ test('the user chat runs on the login, with yena-only config and a clean environ
 	assert.match(config, /profile = "yena"/);
 	assert.ok(existsSync(path.join(paths.grokHome, 'sandbox.toml')));
 	assert.equal(store.read().lastSessionId, 'sess-1');
-	await assert.rejects(provider.open({origin: 'user', fresh: true}, io), /A chat is already open/);
+	await assert.rejects(provider.open({origin: 'user', fresh: false}, io), /This chat is already open/);
 	assert.throws(() => opened.admitSend('unattended'), /does not take messages from unattended runs/);
 	opened.close();
 	await opened.flush();
@@ -151,12 +155,13 @@ test('without the rules module the chat only talks: every tool refused and it sa
 });
 
 test('ask: a read-only one-shot that prints the answer and records it', async () => {
-	const {provider, paths, store} = setup({login: true});
+	const {provider, paths, store, spawns} = setup({login: true});
 	const lines: string[] = [];
 	await provider.ask({origin: 'user', text: 'what is up', fresh: true}, {print: t => lines.push(t)});
 	assert.ok(lines.includes('answer to what is up'));
 	assert.match(lines.at(-1)!, /^\[session sess-1 · model grok-4.6 · Grok login\]$/);
-	assert.match(readFileSync(path.join(paths.grokHome, 'sandbox.toml'), 'utf8'), /read_write = \[\]/);
+	assert.equal(spawns[0]!.env['GROK_SANDBOX'], 'yena-ask');
+	assert.match(readFileSync(path.join(paths.grokHome, 'sandbox.toml'), 'utf8'), /\[profiles\.yena-ask\]\nextends = "read-only"\nread_write = \[\]/);
 	assert.deepEqual(store.history('sess-1'), [
 		{role: 'user', text: 'what is up'},
 		{role: 'assistant', text: 'answer to what is up'},
@@ -181,4 +186,167 @@ test('sessions, history, rename and the chat model', async () => {
 	assert.equal((await provider.running()).sessions.length, 0);
 	assert.equal(provider.validModel('grok-4.6'), true);
 	assert.equal(provider.validModel('rm -rf'), false);
+});
+
+const idle = async (session: {state: string}): Promise<void> => {
+	while (session.state === 'running') await tick(2);
+};
+
+const hold = (agent: FakeAgent): void => {
+	agent.handlers['session/prompt'] = () => undefined;
+	agent.events.on('session/cancel', () => agent.reply(agent.received.filter(m => m.method === 'session/prompt').at(-1)!.id!, {stopReason: 'cancelled'}));
+};
+
+test('chats run side by side: their own answers, eight at most, four at work, stopped one by one', async () => {
+	const {provider, agents, hub} = setup({login: true});
+	const chats: OpenedChat[] = [];
+	for (let i = 0; i < MAX_OPEN; i++) chats.push((await provider.open({origin: 'user', fresh: true}, io))!);
+	await assert.rejects(provider.open({origin: 'user', fresh: true}, io), /8 chats are open here/);
+	chats[0]!.session.send('one');
+	chats[1]!.session.send('two');
+	await Promise.all([idle(chats[0]!.session), idle(chats[1]!.session)]);
+	assert.deepEqual((await provider.history('sess-1')).map(m => m.text), ['one', 'answer to one']);
+	assert.deepEqual((await provider.history('sess-2')).map(m => m.text), ['two', 'answer to two']);
+
+	agents.forEach(hold);
+	for (let i = 0; i < MAX_WORKING; i++) chats[i]!.session.send('work');
+	assert.throws(() => chats[5]!.session.send('more'), /4 chats are working right now/);
+	assert.equal(chats[5]!.session.state, 'idle');
+	const running = await provider.running();
+	assert.equal(running.sessions.length, MAX_OPEN);
+	assert.equal(running.sessions.filter(s => s.state === 'running').length, MAX_WORKING);
+	while (agents.slice(0, 4).some(a => !a.received.some(m => m.method === 'session/prompt' && m.params.prompt.at(-1).text === 'work'))) await tick(2);
+	await assert.rejects(provider.stop('nope'), /No running session matches/);
+	await assert.rejects(provider.stop('sess-'), /Several running sessions match/);
+	await provider.stop('sess-2');
+	await idle(chats[1]!.session);
+	assert.equal(chats[0]!.session.state, 'running');
+	await provider.stop();
+	await Promise.all(chats.map(c => idle(c.session)));
+
+	chats[7]!.close();
+	await chats[7]!.flush();
+	await assert.rejects(provider.open({origin: 'user', fresh: false, resume: 'sess-3'}, io), /This chat is already open/);
+	for (const c of chats) {
+		c.close();
+		await c.flush();
+	}
+	assert.equal(hub.open.size, 0);
+});
+
+test('an ask runs beside the chats, but not in a chat that is open', async () => {
+	const {provider, agents, spawns} = setup({login: true});
+	const opened = (await provider.open({origin: 'user', fresh: true}, {...io, commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))}))!;
+	assert.equal(agents[0]!.received[2]!.params.mcpServers.length, 1);
+	await assert.rejects(provider.ask({origin: 'user', text: 'x', fresh: false}, {print: () => undefined}), /That chat is open; ask there/);
+	const lines: string[] = [];
+	const first = provider.ask({origin: 'user', text: 'x', fresh: true}, {print: t => lines.push(t)});
+	await assert.rejects(provider.ask({origin: 'user', text: 'y', fresh: true}, {print: () => undefined}), /An ask is already running/);
+	await first;
+	assert.ok(lines.includes('answer to x'));
+	assert.deepEqual(agents[1]!.received[2]!.params.mcpServers, [], 'an ask has no console');
+	assert.deepEqual(spawns.map(s => s.env['GROK_SANDBOX']), ['yena', 'yena-ask']);
+	opened.close();
+	await opened.flush();
+});
+
+test('a new model reaches the open chats', async () => {
+	const {provider, agents, store, paths, hub} = setup({login: true});
+	const command = createGrokCommand({paths, store, log: noopLog, env: {}, hub});
+	const lines: string[] = [];
+	const ctx = {print: (t: string) => void lines.push(t)} as unknown as Parameters<typeof command.run>[1];
+	const a = (await provider.open({origin: 'user', fresh: true}, io))!;
+	const b = (await provider.open({origin: 'user', fresh: true}, io))!;
+	await command.run(['model', 'model-x'], ctx);
+	for (const agent of agents) assert.deepEqual(agent.received.at(-1)!.params, {sessionId: agent.id, modelId: 'model-x'});
+	assert.equal(a.session.model, 'model-x');
+	assert.deepEqual(lines, ['New chats use model-x.', 'The 2 open chats use it too.']);
+	agents[1]!.handlers['session/set_model'] = () => Promise.reject(new Error('unknown model id'));
+	await assert.rejects(command.run(['model', 'model-y'], ctx) as Promise<void>, /Grok did not take the model model-y: unknown model id/);
+	assert.equal(a.session.model, 'model-y');
+	assert.equal(b.session.model, 'model-x');
+	for (const c of [a, b]) {
+		c.close();
+		await c.flush();
+	}
+});
+
+const twoTurns = async (env: ReturnType<typeof setup>) => {
+	const opened = (await env.provider.open({origin: 'user', fresh: true}, io))!;
+	for (const text of ['one', 'two']) {
+		opened.session.send(text);
+		await idle(opened.session);
+	}
+	return opened;
+};
+
+const native = (agent: FakeAgent, points = 2): void => {
+	agent.handlers['_x.ai/session/fork'] = () => ({newSessionId: agent.id});
+	agent.handlers['_x.ai/rewind/points'] = () => ({rewind_points: Array.from({length: points}, (_, i) => ({prompt_index: i, has_file_changes: i === 1}))});
+	agent.handlers['_x.ai/rewind/execute'] = p => (p.force ? {success: true, reverted_files: ['/w/a.ts'], conflicts: []} : {success: false, conflicts: []});
+};
+
+test('a fork is a copy grok makes; a rewind cuts it before the chosen message', async () => {
+	const env = setup({login: true, onAgent: a => native(a)});
+	const source = await twoTurns(env);
+	const fork = (await env.provider.open({origin: 'user', fresh: false, resume: 'sess-1', fork: true}, io))!;
+	assert.deepEqual(env.agents[1]!.received.slice(2).map(m => m.method), ['_x.ai/session/fork', 'session/load']);
+	assert.equal(env.agents[1]!.received[2]!.params.sourceSessionId, 'sess-1');
+	assert.equal(fork.session.sessionId, 'sess-2');
+	assert.equal((await env.provider.history('sess-2')).length, 4);
+
+	const [first, second] = await env.provider.prompts('sess-1');
+	const back = (await env.provider.open({origin: 'user', fresh: false, resume: 'sess-1', fork: true, resumeAt: second!.parentUuid!, historyUntil: second!.uuid}, io))!;
+	assert.equal(second!.parentUuid, first!.uuid);
+	assert.deepEqual(env.agents[2]!.received.at(-1)!.params, {sessionId: 'sess-3', targetPromptIndex: 1, mode: 'conversation_only', force: true});
+	assert.deepEqual((await env.provider.history('sess-3')).map(m => m.text), ['one', 'answer to one']);
+	assert.equal((await env.provider.history('sess-1')).length, 4, 'the source stays whole');
+	for (const c of [source, fork, back]) {
+		c.close();
+		await c.flush();
+	}
+});
+
+test("a rewind stops when grok's list of messages is not yena's", async () => {
+	const env = setup({login: true, onAgent: a => native(a, 3)});
+	const source = await twoTurns(env);
+	const first = (await env.provider.prompts('sess-1'))[0]!;
+	await assert.rejects(env.provider.open({origin: 'user', fresh: false, resume: 'sess-1', fork: true, resumeAt: first.uuid}, io), /Grok keeps 3 messages of this chat and yena 2/);
+	assert.equal(env.hub.opening.size, 0);
+	source.close();
+	await source.flush();
+});
+
+test('files go back to before a message, unless something else changed them since', async () => {
+	const env = setup({login: true, onAgent: a => native(a)});
+	const opened = await twoTurns(env);
+	const [first, second] = await env.provider.prompts('sess-1');
+	assert.deepEqual(await opened.session.rewindFiles!(second!.uuid), {canRewind: true, filesChanged: ['/w/a.ts']});
+	assert.deepEqual(env.agents[0]!.received.at(-1)!.params, {sessionId: 'sess-1', targetPromptIndex: 1, mode: 'files_only', force: true});
+	env.agents[0]!.handlers['_x.ai/rewind/execute'] = p => (p.force ? assert.fail('nothing is overwritten') : {success: false, conflicts: [{path: '/w/b.ts'}]});
+	assert.deepEqual(await opened.session.rewindFiles!(first!.uuid), {canRewind: false, error: 'changed since by something else: /w/b.ts'});
+	assert.equal((await opened.session.rewindFiles!('nope')).canRewind, false);
+	opened.close();
+	await opened.flush();
+});
+
+test("grok starts in mounts that let its sandbox hold; where it cannot, the shell is off and the chat says so", async () => {
+	const good = setup({login: true});
+	const opened = (await good.provider.open({origin: 'user', fresh: true}, io))!;
+	if (process.platform === 'linux') assert.ok(good.spawns[0]!.mounts!.join(' ').includes('--dev-bind /dev/null /dev/tty'));
+	assert.doesNotMatch(readFileSync(path.join(good.paths.grokHome, 'config.toml'), 'utf8'), /Bash/);
+	opened.close();
+	await opened.flush();
+
+	const notices: string[] = [];
+	const bad = setup({login: true, problem: 'bubblewrap is not installed'});
+	const second = (await bad.provider.open({origin: 'user', fresh: true}, {...io, notice: (t: string) => void notices.push(t)}))!;
+	assert.equal(bad.spawns[0]!.mounts, undefined);
+	assert.match(notices[0]!, /sandbox cannot start \(bubblewrap is not installed\); the shell is off/);
+	assert.match(readFileSync(path.join(bad.paths.grokHome, 'config.toml'), 'utf8'), /deny = \[.*"Bash\(\*\)"\]/);
+	second.close();
+	await second.flush();
+
+	assert.equal(sandboxEvent('{"enforced":false,"error":"x"}\n{"event_type":"ProfileApplied","enforced":true}\n'), undefined);
+	assert.equal(sandboxEvent('{"event_type":"ApplyFailed","enforced":false,"error":"Landlock path error"}'), 'Landlock path error');
 });

@@ -2,12 +2,12 @@
 
 Grok Build integration for yena: the chat provider `grok` (label `Grok Build`). It drives xAI's official, unmodified `grok` CLI over the Agent Client Protocol (`grok agent stdio`, JSON-RPC on stdin and stdout), the way xAI documents it for "integration into other apps". It never calls the xAI API itself and never reads grok's login tokens.
 
-It is a yena plugin (`runtime: "node"`, `entry: src/index.ts`, `install: bin/install`, version 0.1.0). It depends on chat `^0.7.39` (the contract and `registerChatProvider`) and md; rules (`^0.2.0`, what the chat may touch), account (`^0.9.3`, the `xai-key` kind) and project are optional and loaded at runtime. Without rules the chat only talks: `[permission] deny = ["*"]` refuses every tool (read-only ones included), nothing is writable, and the chat says so. `src/public.ts` gives `deniedPathsFor` (grok's home with its login), which the rules module closes to every other chat. It loads no UI: the views are chat's.
+It is a yena plugin (`runtime: "node"`, `entry: src/index.ts`, `install: bin/install`, version 0.1.5). It depends on core (the console tools' texts), chat `^0.7.54` (the contract and `registerChatProvider`) and md; rules (`^0.2.0`, what the chat may touch), account (`^0.9.3`, the `xai-key` kind) and project are optional and loaded at runtime. Without rules the chat only talks: `[permission] deny = ["*"]` refuses every tool (read-only ones included), nothing is writable, and the chat says so. `src/public.ts` gives `deniedPathsFor` (grok's home with its login), which the rules module closes to every other chat. It loads no UI: the views are chat's.
 
 ## Use
 
 - `grok login` (deny for assistants): signs in with a device code (a SuperGrok or X subscription), in the terminal. The login lives in `<dataDir>/home/.grok/auth.json`.
-- `grok logout` (confirm), `grok status` (safe), `grok model [<model> | default]` (confirm; the model of new chats).
+- `grok logout` (confirm), `grok status` (safe), `grok model [<model> | default]` (confirm; the model of new and open chats, or `default` for new ones).
 - Chats: `chat new --provider grok`, or make Grok Build the default provider in the `Chat` settings tab. `chat ask`, `chat resume`, `chat sessions`, `chat stop` work as for Claude.
 - An xAI API key: `account add <name> xai-key`, `account secret <name> key`, `account grant grok`. `XAI_API_KEY` in yena's environment works too.
 
@@ -23,20 +23,28 @@ The key is redacted from logs and from everything shown (`[xai key]`).
 
 Before every start the provider writes into grok's home:
 
-- `sandbox.toml`, the custom profile `yena`, which extends `read-only`. It can write only the isolated projects with their docs and stages, plus grok's home and `/tmp`. Rules files and deny-write paths are `read_only`. `deny` (kernel-enforced, grok refuses to start when it cannot apply it) lists the rules module's `resolvePolicy` denies: its shared denies (other modules' secrets, `<checkout>/.yena`, `~/.ssh`, the other chats' private run folders in `/tmp`), the `.yenarules` deny-read paths and this module's `state.json`. Only existing, literal paths go in; a path with glob characters is covered by its nearest clean parent.
+- `sandbox.toml`, the custom profile `yena`, which extends `read-only`, and `yena-ask`, the same with nothing writable; `GROK_SANDBOX` names the one of this start. It can write only the isolated projects with their docs and stages, plus grok's home and `/tmp`. Rules files and deny-write paths are `read_only`. `deny` lists the rules module's `resolvePolicy` denies: its shared denies (other modules' secrets, `<checkout>/.yena`, `~/.ssh`, the other chats' private run folders in `/tmp`), the `.yenarules` deny-read paths and this module's `state.json`. Only existing, literal paths go in; a path with glob characters is covered by its nearest clean parent.
 - `config.toml`:
   - `[sandbox] profile = "yena"`;
   - `[shell_environment_policy] inherit = "core"` (commands get no keys or tokens from the environment);
   - Claude, Cursor and Codex hooks and MCP servers off;
   - `[permission]` deny rules for the same paths, and ask rules for the `.yenarules` ask paths.
 
+On Linux grok starts in bubblewrap (`bwrapArgs` in `src/policy.ts`), which closes three gaps of its own sandbox (Landlock):
+- it opens `/dev/tty`, and in a process with no terminal (yena's service) it fails and grok goes on with no sandbox: `/dev/tty` is `/dev/null` there;
+- it gives up over a file in `read_only`, so files (the rules files) are mounted read-only instead and only folders are listed;
+- it does not keep a command from reading a denied path, so denied folders are empty and denied files are `/dev/null`.
+
+Grok tells only `sandbox-events.jsonl` that its sandbox failed. So before the first chat with a policy it is started once with nothing to do (`sandboxProblem`), and the log is read. When the sandbox does not hold, the shell is off (`Bash(*)` denied) and the chat says so. The profile also closes the network to commands (`restrict_network` of `read-only`); grok's own web tools keep it.
+
 grok gets a small environment of its own (`PATH`, locale, `TZ`, proxies, `HOME`, `GROK_HOME`, `GROK_DISABLE_AUTOUPDATER=1`); yena's other variables, credentials included, are not passed.
 
 Permission prompts come over ACP (`session/request_permission`) and are shown by chat's prompt. Allow picks grok's `allow_once` option and "always" its `allow_always`; deny picks `reject_once`. A cancel, an interrupt or a closed chat answers `cancelled`. In `acceptEdits` mode an edit inside a writable folder is accepted without asking. `ask` and a run that shows no prompts refuse every request (`denied-by-policy`). Requests the client did not offer (`fs/*`, `terminal/*`) are answered "method not found".
 
 Residual risks:
-- grok's own built-in read-only tools and commands run without a prompt; reads are bounded only by the sandbox's deny list.
-- A deny glob on Linux covers only files that exist at launch.
+- grok's own built-in read-only tools and commands run without a prompt; reads are bounded only by the denied paths.
+- A deny glob on Linux covers only files that exist at launch, and a denied file that is replaced while grok runs shows again.
+- A `.grok/sandbox.toml` in the checkout could define the same profile name.
 - grok's `auth.json` stays readable to the model (grok needs it).
 - The sandbox profile is fixed per session by name: a resumed session gets the profile as written at that start.
 
@@ -45,7 +53,7 @@ Residual risks:
 `src/session.ts` (`GrokChatSession`, the chat module's `ChatSession`) starts grok on the first need and sends:
 - `initialize` (no client fs or terminal);
 - `authenticate` (`cached_token` or `xai.api_key`);
-- `session/new` (cwd: yena's checkout, no MCP servers) or `session/load`, which drops the history grok replays.
+- `session/new` (cwd: yena's checkout; the only MCP server is yena's console, below) or `session/load`, which drops the history grok replays.
 
 Mapping:
 - **Messages.** A message becomes `session/prompt` with the time and shell context as their own text blocks first.
@@ -58,9 +66,19 @@ Mapping:
   - Plans, `usage_update` and `available_commands_update` feed the plan widget, the context meter and the command hints.
 - **Modes.** Plan mode is grok's `plan` session mode; there is no auto mode.
 - **Interrupt.** It sends `session/cancel`; when grok does not end the prompt within 8 s it is stopped, and the next message loads the session again.
-- **Timeout.** A turn times out after 10 minutes of silence.
+- **Timeout.** A turn times out after 10 minutes of silence; waiting for the user's answer or for a console command does not count.
+- **Fork and rewind.** Grok copies the session itself (`_x.ai/session/fork`); a rewind then cuts the copy before the chosen message (`_x.ai/rewind/execute`, `conversation_only`), after checking that grok counts as many messages as yena's record. `rewindFiles` puts the files grok changed since that message back (`files_only`), unless something else changed one of them later: then none is touched and the chat says which.
+- **Model.** `grok model <model>` also reaches the open chats (`session/set_model`): at once, or with the next message while a chat answers.
 
-Chats are one at a time, local only (no background runner, no hosted chat, no module profiles yet). yena keeps its own record of the login chats in `<dataDir>/history/<session>.jsonl` (messages, titles) and `state.json` (`{v: 1, lastSessionId, chatModel, lastModel}`), because grok's sessions live in its SQLite store.
+Chats run side by side: at most 8 open and 4 at work, each with its own CLI process. `chat ask` runs beside them, but does not continue a chat that is open. They run in yena's process (its service holds them for the windows); there is no background runner of the module's own and no module profiles.
+
+yena keeps its own record of the login chats in `<dataDir>/history/<session>.jsonl` (messages, titles) and `state.json` (`{v: 1, lastSessionId, chatModel, lastModel}`), because grok's sessions live in its SQLite store.
+
+## Console
+
+With `commandBridge` (a chat of the service or a window) the chat gets yena's console as three tools, `list_commands`, `run_command` and `read_output`, the same as in the claude module (`src/console.ts`). They are an MCP server on `127.0.0.1`, one for every start of the CLI, with a random port, a random bearer token and a random name (`yena` and 8 hex digits: a project's own config could name a server too, and must not pass for this one). It refuses a request with an `Origin` or another `Host`, and closes with the CLI. A read-only chat (`chat ask`) and a chat without rules have none.
+
+A `safe` command runs, a `confirm` one asks the user (a `Command` prompt), a `deny` one is refused, as the console decides. "Always" holds for that command until the chat closes; `chat start`, `chat send`, `claude tier`, `claude auth` and `export` are asked every time, and so is everything in plan mode. An interrupt takes the question back and ends the command. A call may take 590 s; comments in the answer's stream keep it alive meanwhile. Grok's own question about these tools is answered for the user, since the console asks itself.
 
 ## Install
 
