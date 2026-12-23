@@ -2,7 +2,7 @@
 
 Grok Build integration for yena: the chat provider `grok` (label `Grok Build`). It drives xAI's official, unmodified `grok` CLI over the Agent Client Protocol (`grok agent stdio`, JSON-RPC on stdin and stdout), the way xAI documents it for "integration into other apps". It never calls the xAI API itself and never reads grok's login tokens.
 
-It is a yena plugin (`runtime: "node"`, `entry: src/index.ts`, `install: bin/install`, version 0.1.8). It depends on core (the console tools' texts), chat `^0.7.54` (the contract and `registerChatProvider`) and md; rules (`^0.2.0`, what the chat may touch), account (`^0.9.3`, the `xai-key` kind) and project are optional and loaded at runtime. Without rules the chat only talks: `[permission] deny = ["*"]` refuses every tool (read-only ones included), nothing is writable, and the chat says so. `src/public.ts` gives `deniedPathsFor` (grok's home with its login), which the rules module closes to every other chat. It loads no UI: the views are chat's.
+It is a yena plugin (`runtime: "node"`, `entry: src/index.ts`, `install: bin/install`, version 0.1.9). It depends on core (the console tools' texts), chat `^0.7.54` (the contract and `registerChatProvider`) and md; rules (`^0.2.0`, what the chat may touch), account (`^0.9.3`, the `xai-key` kind) and project are optional and loaded at runtime. Without rules the chat only talks: `[permission] deny = ["*"]` refuses every tool (read-only ones included), nothing is writable, and the chat says so. `src/public.ts` gives `deniedPathsFor` (grok's home with its login), which the rules module closes to every other chat. It loads no UI: the views are chat's.
 
 ## Use
 

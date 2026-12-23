@@ -7,6 +7,13 @@ export const API_KEY_ONLY = 'This run may use only an xAI API key, and none is s
 
 export type ApiKey = {account: string; value: string};
 
+// The stored keys are closed to this module until the user grants them.
+export class NoGrant extends Error {
+	constructor() {
+		super('grok may not use stored credentials yet. Allow it (only you can): account grant grok');
+	}
+}
+
 const isAccessError = (err: unknown): boolean => (err as {code?: unknown} | null)?.code === 'CREDENTIAL_ACCESS';
 
 const redactors = new Set<string>();
@@ -36,7 +43,7 @@ export async function findApiKey(credentials: Credentials | undefined, env: Node
 				return {account: a.name, value};
 			}
 		} catch (err) {
-			if (isAccessError(err)) throw new Error('grok may not use stored credentials yet. Allow it (only you can): account grant grok');
+			if (isAccessError(err)) throw new NoGrant();
 			throw err;
 		}
 	}

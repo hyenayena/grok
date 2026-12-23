@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import type {CommandBridge, Credentials, Logger} from '../../../src/api.js';
-import {API_KEY_ONLY, findApiKey, redactKeys} from './credentials.js';
+import {API_KEY_ONLY, findApiKey, NoGrant, redactKeys} from './credentials.js';
 import {
 	isInteractive,
 	makeReveal,
@@ -143,7 +143,11 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		if (!keyOnly && loginPresent(paths)) {
 			return {auth: 'cached_token', account: 'Grok login', home: paths.home, grokHome: paths.grokHome, cleanup: () => undefined};
 		}
-		const key = await findApiKey(deps.credentials, deps.env, log);
+		const key = await findApiKey(deps.credentials, deps.env, log).catch((err: unknown) => {
+			// Someone with no login needs the login first, not a grant for a key they may not have.
+			if (!keyOnly && err instanceof NoGrant) throw new Error('Grok is not signed in. Run "grok login"; or, to use a stored xAI API key, allow it (only you can): account grant grok');
+			throw err;
+		});
 		if (!key) throw new Error(keyOnly ? API_KEY_ONLY : 'Grok is not signed in. Run "grok login", or add an xAI API key: account add <name> xai-key');
 		const home = keyHome();
 		return {auth: 'xai.api_key', account: key.account, home: home.home, grokHome: home.grokHome, apiKey: key.value, cleanup: home.remove};

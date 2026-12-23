@@ -14,7 +14,7 @@ import {FakeAgent, fakeBridge, mcp, noopLog, tick} from './helpers.js';
 
 const KEY = 'xai-' + 'K3y'.repeat(10);
 
-const setup = (opts: {login?: boolean; key?: boolean; noRules?: boolean; problem?: string; onPrompt?: (agent: FakeAgent) => void; onAgent?: (agent: FakeAgent) => void} = {}) => {
+const setup = (opts: {noGrant?: boolean; login?: boolean; key?: boolean; noRules?: boolean; problem?: string; onPrompt?: (agent: FakeAgent) => void; onAgent?: (agent: FakeAgent) => void} = {}) => {
 	const root = mkdtempSync(path.join(tmpdir(), 'grok-provider-'));
 	const moduleDir = path.join(root, 'modules', 'grok');
 	mkdirSync(path.join(moduleDir, '.runtime'), {recursive: true});
@@ -30,7 +30,10 @@ const setup = (opts: {login?: boolean; key?: boolean; noRules?: boolean; problem
 	const credentials: Credentials = {
 		available: () => true,
 		grants: async () => [],
-		list: async () => accounts,
+		list: async () => {
+			if (opts.noGrant) throw Object.assign(new Error('no access'), {code: 'CREDENTIAL_ACCESS'});
+			return accounts;
+		},
 		read: async () => KEY,
 		write: async () => undefined,
 		create: async () => accounts[0]!,
@@ -122,6 +125,10 @@ test('without a key an unattended run is refused; without a login the user chat 
 
 	const nothing = setup({});
 	await assert.rejects(nothing.provider.open({origin: 'user', fresh: true}, io), /not signed in/);
+
+	const closed = setup({noGrant: true});
+	await assert.rejects(closed.provider.open({origin: 'user', fresh: true}, io), /not signed in\. Run "grok login".*account grant grok/);
+	await assert.rejects(closed.provider.open({origin: 'module', fresh: true}, io), /^Error: grok may not use stored credentials/);
 });
 
 test('without the rules module the chat only talks: every tool refused and it says so', async () => {
