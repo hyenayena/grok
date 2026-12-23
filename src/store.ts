@@ -22,7 +22,7 @@ type Entry =
 	| {t: number; role: 'assistant'; text: string}
 	| {t: number; role: 'title'; text: string}
 	| {t: number; role: 'end'; outcome: string}
-	// Which CLAUDE.md the chat has.
+	// Which instructions the chat has.
 	| {t: number; role: 'instructions'; mark: string};
 
 export class Store {

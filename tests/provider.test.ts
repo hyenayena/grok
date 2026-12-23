@@ -468,10 +468,10 @@ test('auto mode asks a second grok that has no tools', async () => {
 	await opened.flush();
 });
 
-test('the CLAUDE.md of the md hub goes to every chat, not to a clan and not to the second grok', async () => {
+test('the YENA.md of the md hub goes to every chat, not to a clan and not to the second grok', async () => {
 	const {provider, paths, agents} = setup({login: true});
 	mkdirSync(paths.hubDir, {recursive: true});
-	writeFileSync(path.join(paths.hubDir, 'CLAUDE.md'), 'Answer in Ukrainian.');
+	writeFileSync(path.join(paths.hubDir, 'YENA.md'), 'Answer in Ukrainian.');
 	const hello = (i: number) => agents[i]!.received.find(m => m.method === 'initialize')!.params;
 	const opened = (await provider.open({origin: 'user', fresh: true, mode: 'auto'}, io))!;
 	assert.match(hello(0)._meta.rules, /Answer in Ukrainian\.$/);
@@ -490,10 +490,10 @@ test('the CLAUDE.md of the md hub goes to every chat, not to a clan and not to t
 	await table.flush();
 });
 
-test('a chat opened again is told once of a changed CLAUDE.md, and its copy knows what it has', async () => {
+test('a chat opened again is told once of a changed YENA.md, and its copy knows what it has', async () => {
 	const {provider, paths, agents, store} = setup({login: true});
 	mkdirSync(paths.hubDir, {recursive: true});
-	const write = (text: string) => writeFileSync(path.join(paths.hubDir, 'CLAUDE.md'), text);
+	const write = (text: string) => writeFileSync(path.join(paths.hubDir, 'YENA.md'), text);
 	const ask = async (req: object, ...texts: string[]): Promise<string[]> => {
 		const opened = (await provider.open({origin: 'user', fresh: false, ...req}, io))!;
 		for (const t of texts) {
@@ -515,7 +515,7 @@ test('a chat opened again is told once of a changed CLAUDE.md, and its copy know
 	assert.deepEqual(await ask({resume: 'sess-1'}, 'e'), ['e']);
 	store.fork('sess-1', 'copy', store.prompts('sess-1')[1]!.uuid);
 	assert.notEqual(store.instructions('copy'), store.instructions('sess-1'), 'a copy cut before the change has the old text');
-	unlinkSync(path.join(paths.hubDir, 'CLAUDE.md'));
+	unlinkSync(path.join(paths.hubDir, 'YENA.md'));
 	assert.match((await ask({resume: 'sess-1'}, 'f'))[0]!, /taken away[^|]*\|f$/);
 	assert.deepEqual(store.history('sess-1').filter(m => m.role === 'user').map(m => m.text), ['a', 'b', '/compact', 'c', 'd', 'e', 'f']);
 });
@@ -548,4 +548,23 @@ test('a chat of the user on an API key takes follow-ups, and still no unattended
 	for (const origin of ['module', 'unattended'] as const) assert.throws(() => opened.admitSend(origin));
 	opened.close();
 	await opened.flush();
+});
+
+test('an ordinary chat may change the instructions; an ask, a module chat and a subchat may not', async () => {
+	const {provider, paths, agents} = setup({login: true});
+	mkdirSync(paths.hubDir, {recursive: true});
+	const file = path.join(paths.hubDir, 'YENA.md');
+	writeFileSync(file, 'old rule');
+	const withBridge = {...io, commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))};
+	const tools = async (req: object): Promise<string[]> => {
+		const opened = (await provider.open({origin: 'user', fresh: true, ...req}, withBridge))!;
+		const [entry] = agents.at(-1)!.received.find(m => m.method === 'session/new')!.params.mcpServers;
+		const names = (await mcp(entry, 'tools/list', {})).result.tools.map((t: {name: string}) => t.name);
+		opened.close();
+		await opened.flush();
+		return names;
+	};
+	assert.ok((await tools({})).includes('edit_instructions'));
+	assert.ok(!(await tools({profile: clan})).includes('edit_instructions'));
+	assert.ok(!(await tools({origin: 'assistant', workspace: {write: []}})).includes('edit_instructions'));
 });

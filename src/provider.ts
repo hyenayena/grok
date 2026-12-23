@@ -44,7 +44,7 @@ import {sweepPlaceholders, unreadableFolders} from './placeholders.js';
 import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, userDecides, type PolicyInput} from './policy.js';
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
-import {readInstructions} from './instructions.js';
+import {instructionsToEdit, readInstructions} from './instructions.js';
 import {isModelId, NOT_IN_RECORD, Store} from './store.js';
 import {checkTools, createTable, TABLE_SERVER} from './table.js';
 
@@ -209,6 +209,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 				log,
 			});
 		};
+		const toEdit = opts.readOnly || profile || opts.workspace || policy.toolsOff || policy.readOnlyChat ? undefined : instructionsToEdit(paths.hubDir, [...policy.deny, ...policy.readOnly]);
 		const session: GrokChatSession = new GrokChatSession({
 			spawn: launch => spawn({binary: paths.binary, cwd, env, ...(launch.model !== undefined && {model: launch.model}), ...mounts}),
 			cwd,
@@ -249,6 +250,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			...((opts.readOnly || policy.toolsOff) && {denyAll: true}),
 			...(opts.model && {model: opts.model}),
 			...(opts.bridge && {commandBridge: opts.bridge}),
+			...(toEdit && {instructionsFile: toEdit}),
 			...(!opts.readOnly && {admitTurn}),
 			...(opts.from && {fork: opts.from.fork}),
 			promptAt,
