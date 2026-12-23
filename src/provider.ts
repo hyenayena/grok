@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import path from 'node:path';
 import type {Credentials, Logger} from '../../../src/api.js';
 import {API_KEY_ONLY, findApiKey, redactKeys} from './credentials.js';
 import {
@@ -26,6 +27,7 @@ import {
 	writeGrokConfig,
 	type Paths,
 } from './runtime.js';
+import {createImageStore} from './images.js';
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
 import {isModelId, Store} from './store.js';
@@ -100,6 +102,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			...(opts.mode && {mode: opts.mode}),
 			redact,
 			log,
+			images: createImageStore(path.join(paths.dataDir, 'images'), prep.grokHome),
 			editable: editableIn(policy.readOnlyChat ? [] : policy.writable),
 			...((opts.readOnly || policy.toolsOff) && {denyAll: true}),
 			hooks: {

@@ -49,6 +49,8 @@ Residual risks:
 
 Mapping:
 - **Messages.** A message becomes `session/prompt` with the time and shell context as their own text blocks first.
+- **Pictures** (grok 0.1.4). Each one is an ACP `image` block before the text.
+- **Made pictures** (grok 0.1.4, `src/images.ts`). Ask for a picture, or `/imagine <what>` (sent as what grok's own command asks for). When grok's `image_gen` or `image_edit` finishes, the picture is copied from grok's session folder to `<dataDir>/images/grok-<time>-<id>.<ext>` (only a real picture inside grok's home, at most 20 MB) and given to the chat as a file, which the yena app saves on the user's computer. Grok makes pictures with an API key or a SuperGrok login; other logins get grok's own message about it.
 - **Updates.**
   - Text chunks become `text-delta` events, then one `text` event per block.
   - Thoughts become `thinking` and `thinking-text`.

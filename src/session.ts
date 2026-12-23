@@ -3,6 +3,7 @@ import type {Logger} from '../../../src/api.js';
 import {AcpConnection, AcpError, methodNotFound} from './acp.js';
 import {
 	BASH_REVIEW_MAX,
+	checkImages,
 	clampChars,
 	diffLines,
 	isShellContext,
@@ -11,16 +12,19 @@ import {
 	SHELL_LIMITS,
 	TurnStats,
 	type ChatEvent,
+	type ChatImage,
 	type ChatMode,
 	type ChatSession,
 	type ChatState,
 	type PermissionDecision,
 	type PermissionRequest,
 	type PlanItem,
+	type SendOptions,
 	type ToolRequest,
 	type TurnOutcome,
 	type UiEvent,
 } from './deps/chat.js';
+import {imaginePrompt, madeImage, type ImageStore} from './images.js';
 import {canonicalTool, contentText, isRecord, readCommands, readModel, readModes, readOptions, readPlan, readToolCall, str, toolResultText, type Command, type ToolCall} from './map.js';
 
 export type AgentProcess = {
@@ -55,6 +59,8 @@ export type GrokSessionOptions = {
 	// Every request is refused at once (an ask, a module session that shows no prompts).
 	denyAll?: boolean;
 	hooks?: SessionHooks;
+	// Keeps the pictures grok makes.
+	images?: ImageStore;
 	now?: () => number;
 	silenceMs?: number;
 	cancelGraceMs?: number;
@@ -68,6 +74,8 @@ const STDERR_KEEP = 4096;
 const MAX_TOOLS = 512;
 
 const TOOL_NAMES: ReadonlySet<string> = new Set(['Bash', 'Edit', 'Write', 'Read', 'Grep', 'WebFetch']);
+
+type PromptBlock = {type: 'text'; text: string} | {type: 'image'; mimeType: string; data: string};
 
 type Pending = {request: ToolRequest; resolve: (r: unknown) => void; allowOnce?: string; allowAlways?: string; reject?: string};
 
@@ -92,6 +100,7 @@ export class GrokChatSession implements ChatSession {
 	sessionId: string | undefined;
 	model: string | undefined;
 	readonly needsNewSession = false;
+	readonly takesImages = true;
 	mode: ChatMode;
 	title: string | undefined;
 	plan: readonly PlanItem[] = [];
@@ -257,10 +266,12 @@ export class GrokChatSession implements ChatSession {
 		if (err && this.state !== 'closed') this.opts.log.warn('grok connection closed', {errClass: err.name});
 	}
 
-	send(text: string, opts: {command?: boolean; context?: string; time?: string} = {}): void {
+	send(text: string, opts: SendOptions = {}): void {
 		if (this.state === 'closed') throw new Error('The chat is closed');
 		if (this.state === 'running') throw new Error('yena is still answering');
-		const blocks: {type: 'text'; text: string}[] = [];
+		const images = opts.images ?? [];
+		checkImages(images);
+		const blocks: PromptBlock[] = [];
 		const plain = opts.command === true || text.startsWith('/');
 		if (!plain && opts.time !== undefined) {
 			if (!isTimeContext(opts.time)) throw new Error('The time context is invalid');
@@ -270,7 +281,8 @@ export class GrokChatSession implements ChatSession {
 			if (opts.context.length > SHELL_LIMITS.contextChars || !isShellContext(opts.context)) throw new Error('The shell context is too long');
 			blocks.push({type: 'text', text: opts.context});
 		}
-		blocks.push({type: 'text', text});
+		for (const i of images) blocks.push({type: 'image', mimeType: i.mediaType, data: i.data});
+		blocks.push({type: 'text', text: imaginePrompt(text) ?? text});
 		this.title ??= clampChars(text.replace(/\s+/g, ' ').trim(), 60) || undefined;
 		this.turn = {startedAt: this.now(), stats: new TurnStats(), interrupted: false, timedOut: false};
 		this.text = '';
@@ -281,7 +293,7 @@ export class GrokChatSession implements ChatSession {
 		void this.runTurn(blocks, text);
 	}
 
-	private async runTurn(prompt: {type: 'text'; text: string}[], text: string): Promise<void> {
+	private async runTurn(prompt: PromptBlock[], text: string): Promise<void> {
 		let outcome: TurnOutcome = 'error';
 		let error: string | undefined;
 		this.armSilence();
@@ -548,7 +560,24 @@ export class GrokChatSession implements ChatSession {
 			const isError = call.status === 'failed';
 			this.turn.stats.result(id, isError);
 			this.ui({kind: 'tool-result', toolUseId: id, isError, text: toolResultText(call), durationMs: Math.max(0, this.now() - entry.startedAt)});
+			this.keepImage(call);
 		}
+	}
+
+	private keepImage(call: ToolCall): void {
+		const source = madeImage(call);
+		if (source === undefined || !this.opts.images) return;
+		try {
+			const file = this.opts.images.keep(source);
+			if (file) this.ui({kind: 'file', file});
+			else this.opts.log.warn('made image refused');
+		} catch (err) {
+			this.opts.log.warn('made image not kept', {errClass: err instanceof Error ? err.name : 'unknown'});
+		}
+	}
+
+	async file(id: string): Promise<ChatImage | undefined> {
+		return this.opts.images?.read(id);
 	}
 
 	private flushText(aborted: boolean): void {
