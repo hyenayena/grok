@@ -47,6 +47,7 @@ import {canonicalTool, consoleToolOf, contentText, isRecord, readCommands, readM
 import {TABLE_SERVER, type Table} from './table.js';
 
 export type AgentProcess = {
+	readonly pid?: number | undefined;
 	stdin: Writable;
 	stdout: Readable;
 	stderr: Readable;

@@ -40,6 +40,7 @@ import {
 	type SpawnSpec,
 } from './runtime.js';
 import {createImageStore} from './images.js';
+import {sweepPlaceholders, unreadableFolders} from './placeholders.js';
 import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, userDecides, type PolicyInput} from './policy.js';
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
@@ -152,7 +153,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			if (!keyOnly && err instanceof NoGrant) throw new Error('Grok is not signed in. Run "grok login"; or, to use a stored xAI API key, allow it (only you can): account grant grok');
 			throw err;
 		});
-		if (!key) throw new Error(keyOnly ? API_KEY_ONLY : 'Grok is not signed in. Run "grok login", or add an xAI API key: account add <name> xai-key');
+		if (!key) throw new Error(keyOnly ? API_KEY_ONLY : 'Grok is not signed in. Run "grok login", or add an xAI API key: account add <name> --kind xai-key');
 		const home = keyHome();
 		return {auth: 'xai.api_key', account: key.account, home: home.home, grokHome: home.grokHome, apiKey: key.value, cleanup: home.remove};
 	};
@@ -176,7 +177,21 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		const mounted = process.platform === 'linux' && problem === undefined && !policy.toolsOff;
 		writeGrokConfig(prep.grokHome, policy);
 		const env = buildEnv(deps.env, prep.home, prep.grokHome, {...(prep.apiKey !== undefined && {apiKey: prep.apiKey}), profile: problem !== undefined ? NO_SANDBOX : opts.readOnly || opts.profile ? ASK_PROFILE : PROFILE});
-		const spawn = deps.spawn ?? spawnAgent;
+		const sweeping = mounted && prep.grokHome === paths.grokHome;
+		if (sweeping) {
+			sweepPlaceholders(prep.grokHome);
+			const locked = unreadableFolders(prep.grokHome);
+			if (locked.length > 0) {
+				log.warn('grok home has folders it cannot read', {count: locked.length});
+				opts.notice(`Grok will refuse shell commands in this chat: it cannot read ${locked.slice(0, 3).join(', ')} in its home (${prep.grokHome}). Delete what is named there, then open the chat again.`);
+			}
+		}
+		const spawn = (spec: SpawnSpec) => {
+			const proc = (deps.spawn ?? spawnAgent)(spec);
+			// Its first answer comes from inside its sandbox, so its mounts are made.
+			if (sweeping) proc.stdout.once('data', () => sweepPlaceholders(prep.grokHome, proc.pid));
+			return proc;
+		};
 		const record = opts.record;
 		const {profile} = opts;
 		const cwd = profile ? paths.tableDir : paths.projectDir;

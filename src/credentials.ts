@@ -3,7 +3,7 @@ import type {Credentials, Logger} from '../../../src/api.js';
 export const KEY_KIND = 'xai-key';
 const KEY_FIELD = 'key';
 
-export const API_KEY_ONLY = 'This run may use only an xAI API key, and none is stored. Add one: account add <name> xai-key, then account secret <name> key';
+export const API_KEY_ONLY = 'This run may use only an xAI API key, and none is stored. Add one: account add <name> --kind xai-key, then account secret <name> key';
 
 export type ApiKey = {account: string; value: string};
 
