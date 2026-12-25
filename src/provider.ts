@@ -236,6 +236,10 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		};
 		const skills = opts.readOnly || profile || policy.toolsOff || !opts.bridge ? undefined : createSkills({hub: paths.hubDir, deny: policy.deny, ...(deps.modules && {modules: deps.modules})});
 		const toEdit = opts.readOnly || profile || opts.workspace || policy.toolsOff || policy.readOnlyChat ? undefined : instructionsToEdit(paths.hubDir, [...policy.deny, ...policy.readOnly]);
+		// `chat continue` goes back to the last ordinary chat the user wrote in, not to an empty one.
+		const goBackTo = (id: string): void => {
+			if (store.read().lastSessionId !== id) store.update({lastSessionId: id});
+		};
 		const session: GrokChatSession = new GrokChatSession({
 			spawn: launch => spawn({binary: paths.binary, cwd, env: {...env, ...box?.env}, ...(launch.model !== undefined && {model: launch.model}), ...mounts}),
 			cwd,
@@ -286,11 +290,15 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			hooks: {
 				forked: id => opts.from && store.fork(opts.from.source, id, opts.from.until),
 				session: (id, model) => {
-					// `chat continue` goes back to the last ordinary chat.
 					if (!record || profile) return;
-					store.update({lastSessionId: id, ...(model && isModelId(model) && {lastModel: model})});
+					if (opts.resume || opts.from) goBackTo(id);
+					if (model && isModelId(model)) store.update({lastModel: model});
 				},
-				user: (id, text) => record && store.user(id, text, randomUUID()),
+				user: (id, text) => {
+					if (!record) return;
+					store.user(id, text, randomUUID());
+					if (!profile) goBackTo(id);
+				},
 				assistant: (id, text) => record && store.assistant(id, text),
 				instructions: (id, mark) => record && store.setInstructions(id, mark),
 				turnEnd: (id, outcome) => record && store.end(id, outcome),

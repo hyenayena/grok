@@ -7,7 +7,7 @@ import {test} from 'node:test';
 import type {CredentialAccount, Credentials} from '../../../src/api.js';
 import {createGrokProvider, createHub, MAX_OPEN, MAX_WORKING} from '../src/provider.js';
 import {keyHome, resolvePaths, sandboxEvent, sandboxProblem, type SpawnSpec} from '../src/runtime.js';
-import type {ChatProfile, OpenedChat, UiEvent} from '../src/deps/chat.js';
+import type {ChatProfile, ChatSession, OpenedChat, UiEvent} from '../src/deps/chat.js';
 import type {Phantom} from '../src/deps/phantom.js';
 import {Store} from '../src/store.js';
 import {createGrokCommand} from '../src/commands.js';
@@ -73,6 +73,16 @@ const setup = (opts: {phantom?: Phantom; noGrant?: boolean; login?: boolean; key
 	return {provider, paths, store, agents, spawns, hub};
 };
 
+const say = (session: ChatSession, text: string): Promise<void> =>
+	new Promise(resolve => {
+		const off = session.subscribe(e => {
+			if (e.type !== 'turn-end') return;
+			off();
+			resolve();
+		});
+		session.send(text);
+	});
+
 const io = {print: () => undefined, notice: () => undefined, wait: async () => true};
 
 test('the user chat runs on the login, with yena-only config and a clean environment', async () => {
@@ -88,6 +98,8 @@ test('the user chat runs on the login, with yena-only config and a clean environ
 	const config = readFileSync(path.join(paths.grokHome, 'config.toml'), 'utf8');
 	assert.match(config, /profile = "yena"/);
 	assert.ok(existsSync(path.join(paths.grokHome, 'sandbox.toml')));
+	assert.equal(store.read().lastSessionId, undefined, '`chat continue` does not go back to a chat nobody wrote in');
+	await say(opened.session, 'hi');
 	assert.equal(store.read().lastSessionId, 'sess-1');
 	await assert.rejects(provider.open({origin: 'user', fresh: false}, io), /This chat is already open/);
 	for (const origin of ['unattended', 'report', 'event'] as const) assert.throws(() => opened.admitSend(origin), /does not take messages from unattended runs/);
@@ -248,6 +260,7 @@ test('an ask runs beside the chats, but not in a chat that is open', async () =>
 	const {provider, agents, spawns} = setup({login: true});
 	const opened = (await provider.open({origin: 'user', fresh: true}, {...io, commandBridge: fakeBridge(() => ({status: 'ok', output: ''}))}))!;
 	assert.equal(agents[0]!.received[2]!.params.mcpServers.length, 1);
+	await say(opened.session, 'hi');
 	await assert.rejects(provider.ask({origin: 'user', text: 'x', fresh: false}, {print: () => undefined}), /That chat is open; ask there/);
 	const lines: string[] = [];
 	const first = provider.ask({origin: 'user', text: 'x', fresh: true}, {print: t => lines.push(t)});
