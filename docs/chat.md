@@ -77,6 +77,7 @@ Chat profiles, for example `clan` (`src/table.ts`, `src/aside.ts`).
 
 - **The moderator** is the chat's grok. The profile's system prompt replaces grok's own (`_meta.agentProfile` of `session/new` and `session/load`). Its only tools are the two that call MCP servers, `Agent` and `SendMessage` of a small MCP server of yena's (`yenatable`).
 - **Each character** is another grok process started the same way, with no tools, in the chat's model. It remembers the conversation while the chat is open, stops after the profile's idle time and loads it again when called.
+- **What it hears** is chat's (`createTableLog`): the message, the others' lines, and what it missed while it was silent. In a chat opened again it gets the whole talk.
 - **The limits** hold in the server, not in the prompt: calls per message, one call per character, what a character is told.
 - **A profile that needs any other tool** is refused.
 - `chat continue` does not go back to a module chat. After a resume the moderator remembers the conversation and the characters start anew.

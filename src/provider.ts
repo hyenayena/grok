@@ -16,6 +16,7 @@ import {
 	type OpenEnv,
 	type OpenRequest,
 	type Origin,
+	type TableEntry,
 	type Workspace,
 } from './deps/chat.js';
 import {Aside} from './aside.js';
@@ -158,7 +159,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		return {auth: 'xai.api_key', account: key.account, home: home.home, grokHome: home.grokHome, apiKey: key.value, cleanup: home.remove};
 	};
 
-	const makeSession = async (prep: Prepared, opts: {resume?: string; model?: string; mode?: OpenRequest['mode']; readOnly?: boolean; record: boolean; notice: (text: string) => void; bridge?: CommandBridge; from?: ForkFrom; profile?: ChatProfile; workspace?: Workspace}) => {
+	const makeSession = async (prep: Prepared, opts: {resume?: string; model?: string; mode?: OpenRequest['mode']; readOnly?: boolean; record: boolean; notice: (text: string) => void; bridge?: CommandBridge; from?: ForkFrom; profile?: ChatProfile; table?: readonly TableEntry[]; workspace?: Workspace}) => {
 		const rules = await (deps.rules ?? loadRulesPolicy)();
 		if (!rules) {
 			log.warn('rules module missing: tools off');
@@ -226,6 +227,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 							voice: name => aside(profile.agents[name]!.prompt, {remembers: true, idleMs: profile.keepAliveMs ?? ASIDE_IDLE_MS, timeoutMs: AGENT_TIMEOUT_MS}),
 							redact,
 							log,
+							...(opts.table && {earlier: opts.table}),
 						}),
 					}
 				: !opts.readOnly &&
@@ -359,7 +361,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 				if (openSessions(hub).length + hub.opening.size === 0) forgetAsides(paths);
 				hub.opening.add(opening);
 				session = await makeSession(prep, {
-					...(profile && {profile}),
+					...(profile && {profile, ...(req.table && {table: req.table})}),
 					...(forking ? {from: forkFrom(resume, req.resumeAt)} : resume && {resume}),
 					...(model && {model}),
 					...(req.mode && {mode: req.mode}),
