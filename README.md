@@ -65,4 +65,4 @@ The Linux builds need glibc 2.28+: on the Alpine image they run only with `gcomp
 
 ## Terms
 
-xAI's documentation supports headless and ACP use "in scripts or bots, or … in other apps"; this module drives only the official CLI with the user's own login or key. Unattended runs stay on an API key.
+xAI's documentation supports headless and ACP use "in scripts or bots, or … in other apps"; this module drives only the official CLI with the user's own login or key. Unattended runs stay on an API key. Reports of subchats and events of monitors start a turn only in a chat on an API key; on the login they wait for the user's next message.

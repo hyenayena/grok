@@ -8,7 +8,9 @@ export {
 	diffLines,
 	isInteractive,
 	isPassReply,
+	isFollowUp,
 	isShellContext,
+	narrowReader,
 	isTimeContext,
 	makeReveal,
 	makeScrub,
@@ -43,4 +45,5 @@ export {
 	type ToolRequest,
 	type TurnOutcome,
 	type UiEvent,
+	type Workspace,
 } from '../../../chat/src/public.js';

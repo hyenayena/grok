@@ -88,7 +88,7 @@ test('the user chat runs on the login, with yena-only config and a clean environ
 	assert.ok(existsSync(path.join(paths.grokHome, 'sandbox.toml')));
 	assert.equal(store.read().lastSessionId, 'sess-1');
 	await assert.rejects(provider.open({origin: 'user', fresh: false}, io), /This chat is already open/);
-	assert.throws(() => opened.admitSend('unattended'), /does not take messages from unattended runs/);
+	for (const origin of ['unattended', 'report', 'event'] as const) assert.throws(() => opened.admitSend(origin), /does not take messages from unattended runs/);
 	opened.close();
 	await opened.flush();
 });
@@ -518,4 +518,34 @@ test('a chat opened again is told once of a changed CLAUDE.md, and its copy know
 	unlinkSync(path.join(paths.hubDir, 'CLAUDE.md'));
 	assert.match((await ask({resume: 'sess-1'}, 'f'))[0]!, /taken away[^|]*\|f$/);
 	assert.deepEqual(store.history('sess-1').filter(m => m.role === 'user').map(m => m.text), ['a', 'b', '/compact', 'c', 'd', 'e', 'f']);
+});
+
+test('a subchat writes only in its workspace, and only while the project is isolated', async () => {
+	const {provider, paths} = setup({key: true, login: true});
+	const data = path.dirname(paths.dataDir);
+	const workplace = path.join(path.dirname(data), 'workplace');
+	const tree = path.join(workplace, 'app', '.yena-worktrees', 'x');
+	mkdirSync(tree, {recursive: true});
+	mkdirSync(path.join(data, 'project'), {recursive: true});
+	writeFileSync(path.join(data, 'project', 'state.json'), JSON.stringify({v: 1, workplace, stage: path.join(path.dirname(data), 'stage'), session: {isolated: ['app'], stages: []}}));
+	const written: string[] = [];
+	for (const workspace of [undefined, {write: [tree, path.join(workplace, 'other')]}, {write: []}]) {
+		const opened = await provider.open({origin: workspace ? 'assistant' : 'user', fresh: true, ...(workspace && {workspace})}, io);
+		assert.ok(opened);
+		written.push(readFileSync(path.join(paths.grokHome, 'sandbox.toml'), 'utf8'));
+		opened.close();
+		await opened.flush();
+	}
+	const has = (text: string, dir: string): boolean => text.replaceAll('\\', '').includes(dir);
+	assert.deepEqual(written.map(w => [has(w, path.join(workplace, 'app')), has(w, tree), has(w, path.join(workplace, 'other'))]), [[true, false, false], [true, true, false], [false, false, false]]);
+});
+
+test('a chat of the user on an API key takes follow-ups, and still no unattended runs', async () => {
+	const {provider} = setup({login: false, key: true});
+	const opened = await provider.open({origin: 'user', fresh: true}, io);
+	assert.ok(opened);
+	for (const origin of ['report', 'event'] as const) opened.admitSend(origin);
+	for (const origin of ['module', 'unattended'] as const) assert.throws(() => opened.admitSend(origin));
+	opened.close();
+	await opened.flush();
 });

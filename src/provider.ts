@@ -3,7 +3,9 @@ import path from 'node:path';
 import type {CommandBridge, Credentials, Logger} from '../../../src/api.js';
 import {API_KEY_ONLY, findApiKey, NoGrant, redactKeys} from './credentials.js';
 import {
+	isFollowUp,
 	isInteractive,
+	narrowReader,
 	makeReveal,
 	makeScrub,
 	type AskEnv,
@@ -14,6 +16,7 @@ import {
 	type OpenEnv,
 	type OpenRequest,
 	type Origin,
+	type Workspace,
 } from './deps/chat.js';
 import {Aside} from './aside.js';
 import {createJudge, JUDGE_TIMEOUT_MS, judgePrompt} from './auto.js';
@@ -154,13 +157,15 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		return {auth: 'xai.api_key', account: key.account, home: home.home, grokHome: home.grokHome, apiKey: key.value, cleanup: home.remove};
 	};
 
-	const makeSession = async (prep: Prepared, opts: {resume?: string; model?: string; mode?: OpenRequest['mode']; readOnly?: boolean; record: boolean; notice: (text: string) => void; bridge?: CommandBridge; from?: ForkFrom; profile?: ChatProfile}) => {
+	const makeSession = async (prep: Prepared, opts: {resume?: string; model?: string; mode?: OpenRequest['mode']; readOnly?: boolean; record: boolean; notice: (text: string) => void; bridge?: CommandBridge; from?: ForkFrom; profile?: ChatProfile; workspace?: Workspace}) => {
 		const rules = await (deps.rules ?? loadRulesPolicy)();
 		if (!rules) {
 			log.warn('rules module missing: tools off');
 			opts.notice(NO_RULES_NOTICE);
 		}
-		const gathered = await gatherPolicy({paths, log, projects: await withProjects(paths), ...(rules && {rules})});
+		const wide = await withProjects(paths);
+		const projects = wide && narrowReader(wide, opts.workspace);
+		const gathered = await gatherPolicy({paths, log, ...(projects && {projects}), ...(rules && {rules})});
 		const problem = gathered.toolsOff ? undefined : await sandbox(gathered);
 		if (problem !== undefined) {
 			log.warn('grok sandbox unavailable');
@@ -300,6 +305,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		label: 'Grok Build',
 		modes: ['default', 'acceptEdits', 'plan', 'auto'],
 		profiles: true,
+		workspaces: true,
 		redact,
 
 		admit: async origin => {
@@ -343,6 +349,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 					record: viaLogin,
 					notice: io.notice,
 					...(io.commandBridge && {bridge: io.commandBridge}),
+					...(req.workspace && {workspace: req.workspace}),
 				});
 				await session.start();
 			} catch (err) {
@@ -364,7 +371,9 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 				...(resume && {resume}),
 				detachedWhileRunning: () => false,
 				admitSend: origin => {
-					if (keyOnlyFor(origin) && !keyOnly) throw new Error('The open chat does not take messages from unattended runs');
+					// With an API key follow-ups (a subchat's report, a watch's event) go in; the grok login takes only the user's
+					// messages, as long as xAI's terms do not say more: there they wait for the user's next one.
+					if (keyOnlyFor(origin) && !keyOnly && !(isFollowUp(origin) && !viaLogin)) throw new Error('The open chat does not take messages from unattended runs');
 				},
 				close: () => session.close(),
 				flush: async () => {
