@@ -46,6 +46,7 @@ import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, userDecides, t
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
 import {instructionsToEdit, readInstructions} from './instructions.js';
+import {createSkills, skillRules} from './skills.js';
 import {isModelId, NOT_IN_RECORD, Store} from './store.js';
 import {checkTools, createTable, TABLE_SERVER} from './table.js';
 
@@ -55,6 +56,8 @@ export type ProviderDeps = {
 	log: Logger;
 	credentials?: Credentials;
 	env: NodeJS.ProcessEnv;
+	// The installed modules, for their skills.
+	modules?: readonly {name: string; skill?: string}[];
 	// Tests replace grok.
 	spawn?: (spec: SpawnSpec) => AgentProcess;
 	// Tests replace the start of grok that shows whether its sandbox holds.
@@ -209,6 +212,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 				log,
 			});
 		};
+		const skills = opts.readOnly || profile || policy.toolsOff || !opts.bridge ? undefined : createSkills({hub: paths.hubDir, deny: policy.deny, ...(deps.modules && {modules: deps.modules})});
 		const toEdit = opts.readOnly || profile || opts.workspace || policy.toolsOff || policy.readOnlyChat ? undefined : instructionsToEdit(paths.hubDir, [...policy.deny, ...policy.readOnly]);
 		const session: GrokChatSession = new GrokChatSession({
 			spawn: launch => spawn({binary: paths.binary, cwd, env, ...(launch.model !== undefined && {model: launch.model}), ...mounts}),
@@ -216,7 +220,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			auth: prep.auth,
 			...(sweep && {shellRefused: () => sweep()}),
 			...(profile?.loadInstructions !== false && {
-				instructions: () => readInstructions(paths.hubDir, policy.deny, opts.notice),
+				instructions: () => [readInstructions(paths.hubDir, policy.deny, opts.notice), skillRules(skills)].filter(t => t !== undefined).join('\n\n') || undefined,
 				instructionsOf: id => store.instructions(id),
 			}),
 			...(profile
@@ -253,6 +257,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			...(opts.model && {model: opts.model}),
 			...(opts.bridge && {commandBridge: opts.bridge}),
 			...(toEdit && {instructionsFile: toEdit}),
+			...(skills && {skills}),
 			...(!opts.readOnly && {admitTurn}),
 			...(opts.from && {fork: opts.from.fork}),
 			promptAt,
