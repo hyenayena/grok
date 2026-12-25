@@ -184,7 +184,7 @@ const run = (event: string, input: string, env: NodeJS.ProcessEnv, marked = true
 		let out = '';
 		p.stdout.on('data', (d: Buffer) => (out += String(d)));
 		p.once('error', reject);
-		p.once('exit', code => (code === 0 ? resolve(out) : reject(new Error(`exit ${code}`))));
+		p.once('close', code => (code === 0 ? resolve(out) : reject(new Error(`exit ${code}`))));
 		p.stdin.on('error', () => undefined);
 		p.stdin.end(input);
 	});
