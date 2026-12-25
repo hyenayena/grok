@@ -77,6 +77,8 @@ export type GrokSessionOptions = {
 	spawn: (launch: Launch) => AgentProcess;
 	cwd: string;
 	auth: AuthMethod;
+	// Grok refused to start a command at all.
+	shellRefused?: () => void;
 	resume?: string;
 	mode?: ChatMode;
 	model?: string;
@@ -117,6 +119,8 @@ export type GrokSessionOptions = {
 };
 
 const PROTOCOL_VERSION = 1;
+// Grok refusing every command over a folder in its home it cannot look at (placeholders.ts).
+const SHELL_REFUSED = /\bspawn shell in .*Operation not permitted/;
 const SILENCE_MS = 10 * 60 * 1000;
 const CANCEL_GRACE_MS = 8000;
 // Grok connects to the console in its own time; a message sent before that finds no commands.
@@ -913,8 +917,10 @@ export class GrokChatSession implements ChatSession {
 		if (!entry.done && (call.status === 'completed' || call.status === 'failed')) {
 			entry.done = true;
 			const isError = call.status === 'failed';
+			const text = toolResultText(call);
+			if (SHELL_REFUSED.test(text)) this.opts.shellRefused?.();
 			this.turn.stats.result(id, isError);
-			this.ui({kind: 'tool-result', toolUseId: id, isError, text: toolResultText(call), durationMs: Math.max(0, this.now() - entry.startedAt)});
+			this.ui({kind: 'tool-result', toolUseId: id, isError, text, durationMs: Math.max(0, this.now() - entry.startedAt)});
 			this.keepImage(call);
 		}
 	}

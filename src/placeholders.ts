@@ -1,5 +1,6 @@
 import {lstatSync, readdirSync, readFileSync, rmdirSync, unlinkSync} from 'node:fs';
 import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 
 // Grok covers every folder and file its sandbox denies with an empty one nobody may open, kept in its home under the
 // number of the process that made it, and never removes it. Before each command it looks through its home, and one of
@@ -39,13 +40,15 @@ function startedBy(pid: number, root: number, look: Look): boolean {
 }
 
 // Removes the names whose Grok is gone, or has its mounts: the one started as `ready`, and any that has run for a while.
-export function sweepPlaceholders(grokHome: string, ready?: number, look: Look = ownerOf): void {
+// False: the disk did not let one go.
+export function sweepPlaceholders(grokHome: string, ready?: number, look: Look = ownerOf): boolean {
 	let names: string[];
 	try {
 		names = readdirSync(grokHome);
 	} catch {
-		return;
+		return true;
 	}
+	let clean = true;
 	for (const name of names) {
 		const m = NAME.exec(name);
 		if (!m) continue;
@@ -58,10 +61,47 @@ export function sweepPlaceholders(grokHome: string, ready?: number, look: Look =
 			// Neither follows a link nor takes a folder with something in it.
 			if (m[1]) rmdirSync(file);
 			else unlinkSync(file);
-		} catch {
-			// unreadableFolders tells of one that stays in the way
+		} catch (err) {
+			// ENOENT: a name a shared disk still lists, or another chat was first.
+			if ((err as NodeJS.ErrnoException).code !== 'ENOENT') clean = false;
 		}
 	}
+	return clean;
+}
+
+// A shared disk refuses a name now and lets it go a moment later.
+export const BEFORE_START_MS: readonly number[] = [100, 200, 400, 800];
+const LATER_MS: readonly number[] = [500, 1000, 2000, 5000, 15_000, 60_000];
+
+// Sweeps again until no folder makes Grok refuse its commands, or the waits are over; the folders that still do.
+export async function clearTheWay(grokHome: string, waits: readonly number[] = BEFORE_START_MS): Promise<string[]> {
+	sweepPlaceholders(grokHome);
+	let locked = unreadableFolders(grokHome);
+	for (const ms of waits) {
+		if (locked.length === 0) break;
+		await delay(ms);
+		sweepPlaceholders(grokHome);
+		locked = unreadableFolders(grokHome);
+	}
+	return locked;
+}
+
+// Sweeps at once and, when the disk refuses, a few times more; one round at a time.
+export function createSweeper(grokHome: string, waits: readonly number[] = LATER_MS): (ready?: number) => void {
+	let going = false;
+	const again = async (): Promise<void> => {
+		for (const ms of waits) {
+			await delay(ms, undefined, {ref: false});
+			if (sweepPlaceholders(grokHome)) return;
+		}
+	};
+	return ready => {
+		if (sweepPlaceholders(grokHome, ready) || going) return;
+		going = true;
+		void again().finally(() => {
+			going = false;
+		});
+	};
 }
 
 // Folders in Grok's home that make it refuse every command. Its own placeholders are fine as long as it can look at them.

@@ -570,3 +570,23 @@ test('without a file to change the chat has no such tool', async () => {
 	assert.equal(none.result, undefined);
 	assert.deepEqual(none.writes, []);
 });
+
+test('a command Grok refused to start is told, any other failure is not', async () => {
+	const agent = new FakeAgent();
+	const said = (id: string, text: string): void => {
+		agent.update({sessionUpdate: 'tool_call', toolCallId: id, title: 'ls', kind: 'execute', status: 'pending', rawInput: {command: 'ls'}});
+		agent.update({sessionUpdate: 'tool_call_update', toolCallId: id, status: 'failed', content: [{type: 'content', content: {type: 'text', text}}]});
+	};
+	agent.handlers['session/prompt'] = (_params, msg) => {
+		said('t1', 'ls: x: Operation not permitted');
+		said('t2', 'Terminal error: IO Error: spawn shell in /app: Operation not permitted (os error 1)');
+		setTimeout(() => agent.reply(msg.id!, {stopReason: 'end_turn'}), 5);
+		return undefined;
+	};
+	let refused = 0;
+	const {session, events} = make(agent, {shellRefused: () => void refused++});
+	session.send('hi');
+	await turnEnd(events);
+	assert.equal(refused, 1);
+	session.close();
+});

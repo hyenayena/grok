@@ -41,7 +41,7 @@ import {
 	type SpawnSpec,
 } from './runtime.js';
 import {createImageStore} from './images.js';
-import {sweepPlaceholders, unreadableFolders} from './placeholders.js';
+import {clearTheWay, createSweeper} from './placeholders.js';
 import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, userDecides, type PolicyInput} from './policy.js';
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
@@ -178,10 +178,9 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		const mounted = process.platform === 'linux' && problem === undefined && !policy.toolsOff;
 		writeGrokConfig(prep.grokHome, policy);
 		const env = buildEnv(deps.env, prep.home, prep.grokHome, {...(prep.apiKey !== undefined && {apiKey: prep.apiKey}), profile: problem !== undefined ? NO_SANDBOX : opts.readOnly || opts.profile ? ASK_PROFILE : PROFILE});
-		const sweeping = mounted && prep.grokHome === paths.grokHome;
-		if (sweeping) {
-			sweepPlaceholders(prep.grokHome);
-			const locked = unreadableFolders(prep.grokHome);
+		const sweep = mounted && prep.grokHome === paths.grokHome ? createSweeper(prep.grokHome) : undefined;
+		if (sweep) {
+			const locked = await clearTheWay(prep.grokHome);
 			if (locked.length > 0) {
 				log.warn('grok home has folders it cannot read', {count: locked.length});
 				opts.notice(`Grok will refuse shell commands in this chat: it cannot read ${locked.slice(0, 3).join(', ')} in its home (${prep.grokHome}). Delete what is named there, then open the chat again.`);
@@ -190,7 +189,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		const spawn = (spec: SpawnSpec) => {
 			const proc = (deps.spawn ?? spawnAgent)(spec);
 			// Its first answer comes from inside its sandbox, so its mounts are made.
-			if (sweeping) proc.stdout.once('data', () => sweepPlaceholders(prep.grokHome, proc.pid));
+			if (sweep) proc.stdout.once('data', () => sweep(proc.pid));
 			return proc;
 		};
 		const record = opts.record;
@@ -215,6 +214,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 			spawn: launch => spawn({binary: paths.binary, cwd, env, ...(launch.model !== undefined && {model: launch.model}), ...mounts}),
 			cwd,
 			auth: prep.auth,
+			...(sweep && {shellRefused: () => sweep()}),
 			...(profile?.loadInstructions !== false && {
 				instructions: () => readInstructions(paths.hubDir, policy.deny, opts.notice),
 				instructionsOf: id => store.instructions(id),

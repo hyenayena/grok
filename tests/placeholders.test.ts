@@ -3,7 +3,7 @@ import {chmodSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync} from 'nod
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import {ownerOf, sweepPlaceholders, unreadableFolders} from '../src/placeholders.js';
+import {clearTheWay, createSweeper, ownerOf, sweepPlaceholders, unreadableFolders} from '../src/placeholders.js';
 
 const home = (...pids: number[]): string => {
 	const dir = mkdtempSync(path.join(tmpdir(), 'grok-home-'));
@@ -67,4 +67,32 @@ test('the owner of a process is read from /proc', {skip: process.platform !== 'l
 	assert.equal(me?.parent, process.ppid);
 	assert.ok(me.ageMs > 0 && me.ageMs < 600_000);
 	assert.equal(ownerOf(2 ** 30), undefined);
+});
+
+test('a sweep the disk refuses is tried again, before a start and after one', {skip: process.getuid?.() === 0}, async () => {
+	const later = async (use: (dir: string) => Promise<void> | void): Promise<string> => {
+		const dir = home();
+		mkdirSync(path.join(dir, 'sandbox-blocked-dir.1073741824'));
+		// A folder that lets nothing in it be removed or looked at stands in for the disk; readable, so its names show.
+		chmodSync(dir, 0o400);
+		setTimeout(() => chmodSync(dir, 0o700), 30);
+		await use(dir);
+		return dir;
+	};
+	const before = await later(async dir => assert.deepEqual(await clearTheWay(dir, [10, 10, 60, 60]), []));
+	assert.deepEqual(left(before), []);
+	const after = await later(dir => {
+		const sweep = createSweeper(dir, [10, 60, 60]);
+		sweep();
+		sweep();
+	});
+	await new Promise(r => setTimeout(r, 200));
+	assert.deepEqual(left(after), []);
+});
+
+test('a folder that stays in the way is told after the last try', {skip: process.getuid?.() === 0}, async () => {
+	const dir = home();
+	mkdirSync(path.join(dir, 'locked'));
+	chmodSync(path.join(dir, 'locked'), 0);
+	assert.deepEqual(await clearTheWay(dir, [1, 1]), ['locked']);
 });
