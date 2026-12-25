@@ -108,6 +108,23 @@ With `commandBridge` (a chat of the service or a window) the chat gets yena's co
 - A call may take 590 s; comments in the answer's stream keep it alive meanwhile.
 - Grok's own question about these tools is answered for you, since the console asks itself.
 
+## Phantom comments
+
+With the optional `phantom` module the model sees its own notes in the files it reads, and they never reach the disk. `src/phantom.ts` does it through grok's own hooks, so grok reads and writes the files itself, inside its sandbox. Only in a chat with tools: not in `ask`, not in a module chat.
+
+| Hook | What happens |
+|---|---|
+| `PostToolUse` of `read_file` | The notes go into the text the model gets, each on a row of its own. Grok numbers only every tenth line, so the line after a row gets its number too |
+| `PreToolUse` of `search_replace` and `write` | Phantom rows are taken out of the new text, and copied ones out of `old_string`. Grok's rules, your prompt and the mode see the cleaned edit; the answer never allows anything |
+| `PostToolUse` of the same | The notes are saved, once grok says the edit was made |
+| `PostToolUse` of `run_terminal_command` | A command that carried the mark is told that the shell writes files as they are |
+
+- **A long read:** a hook gets at most 128 KB and may give back 64 K characters. Past that the notes of the lines come beside the text.
+- **An edit that only adds a note** is refused by the hook, since it changes no code; the note is saved.
+- **Fails closed for writes:** without an answer from yena an edit with a phantom comment is refused. A read just goes on without the notes.
+
+**The way to yena** (`src/hookbox.ts`, `src/phantom-hook.sh`): a hook runs in grok's sandbox, which has no network. The event goes out as a file in `/tmp/yena-grok-<uid>/hooks-<pid>-<hex>`, and the answer comes back in `<dataDir>/hooks/hooks-<pid>-<hex>`, which the sandbox can only read. Both go when the chat closes. It costs about 30 ms for each read or edit. A command of the model could write an event of its own; so the notes are shown only for files the chat may read and saved only for files it may write.
+
 ## Data
 
 yena keeps its own record of the login chats, because grok's sessions live in its SQLite store.

@@ -23,6 +23,7 @@ Two custom profiles; `GROK_SANDBOX` names the one of this start.
 - `[sandbox] profile = "yena"`.
 - `[shell_environment_policy] inherit = "core"`: commands get no keys or tokens from the environment.
 - Claude, Cursor and Codex hooks and MCP servers are off.
+- With the `phantom` module: `[[hooks.PreToolUse]]` and `[[hooks.PostToolUse]]` that run `phantom-hook.sh` of grok's home, see [Phantom comments](chat.md#phantom-comments). They clean an edit or refuse it, and never allow one.
 - `[permission]`: deny rules for the same paths, and ask rules for the `.yenarules` ask paths.
 
 ## Bubblewrap around grok's own sandbox

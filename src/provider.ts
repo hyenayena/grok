@@ -35,6 +35,7 @@ import {
 	runtimeVersion,
 	sandboxProblem,
 	spawnAgent,
+	tmpRoot,
 	withProjects,
 	writeGrokConfig,
 	type Paths,
@@ -44,6 +45,9 @@ import {createImageStore} from './images.js';
 import {clearTheWay, createSweeper} from './placeholders.js';
 import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, userDecides, type PolicyInput} from './policy.js';
 import {GrokChatSession, type AgentProcess, type AuthMethod} from './session.js';
+import {loadPhantom, type Phantom} from './deps/phantom.js';
+import {openHookBox, type HookBox} from './hookbox.js';
+import {phantomHook, POST_TOOLS, PRE_TOOLS, SHELL_TOOL_NAME} from './phantom.js';
 import {loadRulesPolicy, NO_RULES_NOTICE, type RulesPolicy} from './deps/rules.js';
 import {instructionsToEdit, readInstructions} from './instructions.js';
 import {createSkills, skillRules} from './skills.js';
@@ -64,6 +68,8 @@ export type ProviderDeps = {
 	sandboxProblem?: (input: PolicyInput) => Promise<string | undefined>;
 	// Tests replace the rules module (undefined: not installed).
 	rules?: () => Promise<RulesPolicy | undefined>;
+	// Tests replace the phantom module (undefined: not installed).
+	phantom?: () => Promise<Phantom | undefined>;
 	askTimeoutMs?: number;
 };
 
@@ -132,6 +138,7 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		return problem;
 	};
 
+	let phantomHooks: Parameters<typeof writeGrokConfig>[2];
 	const promptAt = (id: string, uuid: string): {index: number; total: number} | undefined => {
 		const all = store.prompts(id);
 		const index = all.findIndex(p => p.uuid === uuid);
@@ -179,7 +186,10 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		const policy = problem === undefined ? gathered : {...gathered, shell: false};
 		// Without tools there is nothing to mask.
 		const mounted = process.platform === 'linux' && problem === undefined && !policy.toolsOff;
-		writeGrokConfig(prep.grokHome, policy);
+		const phantom = opts.readOnly || opts.profile || policy.toolsOff ? undefined : await (deps.phantom ?? (() => loadPhantom(paths.dataDir, log)))();
+		// Every start writes the one config of this home, so a chat without the hooks must not take them from the others.
+		phantomHooks ??= phantom && {mark: phantom.mark, pre: PRE_TOOLS, post: POST_TOOLS, shell: SHELL_TOOL_NAME};
+		writeGrokConfig(prep.grokHome, policy, phantomHooks);
 		const env = buildEnv(deps.env, prep.home, prep.grokHome, {...(prep.apiKey !== undefined && {apiKey: prep.apiKey}), profile: problem !== undefined ? NO_SANDBOX : opts.readOnly || opts.profile ? ASK_PROFILE : PROFILE});
 		const sweep = mounted && prep.grokHome === paths.grokHome ? createSweeper(prep.grokHome) : undefined;
 		if (sweep) {
@@ -188,6 +198,18 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 				log.warn('grok home has folders it cannot read', {count: locked.length});
 				opts.notice(`Grok will refuse shell commands in this chat: it cannot read ${locked.slice(0, 3).join(', ')} in its home (${prep.grokHome}). Delete what is named there, then open the chat again.`);
 			}
+		}
+		let box: HookBox | undefined;
+		if (phantom) {
+			const answers = path.join(paths.dataDir, 'hooks');
+			for (const dir of [tmpRoot(), answers]) ensurePrivateDir(dir);
+			const scope = {cwd: paths.projectDir, writable: policy.readOnlyChat ? [] : policy.writable, readOnly: policy.readOnly, deny: policy.deny};
+			box = openHookBox({requests: tmpRoot(), answers, answer: phantomHook(phantom, scope, log), log});
+			const {cleanup} = prep;
+			prep.cleanup = () => {
+				box?.close();
+				cleanup();
+			};
 		}
 		const spawn = (spec: SpawnSpec) => {
 			const proc = (deps.spawn ?? spawnAgent)(spec);
@@ -215,12 +237,12 @@ export function createGrokProvider(deps: ProviderDeps, hub: Hub): ChatProvider {
 		const skills = opts.readOnly || profile || policy.toolsOff || !opts.bridge ? undefined : createSkills({hub: paths.hubDir, deny: policy.deny, ...(deps.modules && {modules: deps.modules})});
 		const toEdit = opts.readOnly || profile || opts.workspace || policy.toolsOff || policy.readOnlyChat ? undefined : instructionsToEdit(paths.hubDir, [...policy.deny, ...policy.readOnly]);
 		const session: GrokChatSession = new GrokChatSession({
-			spawn: launch => spawn({binary: paths.binary, cwd, env, ...(launch.model !== undefined && {model: launch.model}), ...mounts}),
+			spawn: launch => spawn({binary: paths.binary, cwd, env: {...env, ...box?.env}, ...(launch.model !== undefined && {model: launch.model}), ...mounts}),
 			cwd,
 			auth: prep.auth,
 			...(sweep && {shellRefused: () => sweep()}),
 			...(profile?.loadInstructions !== false && {
-				instructions: () => [readInstructions(paths.hubDir, policy.deny, opts.notice), skillRules(skills)].filter(t => t !== undefined).join('\n\n') || undefined,
+				instructions: () => [readInstructions(paths.hubDir, policy.deny, opts.notice), skillRules(skills), phantom?.hint].filter(t => t !== undefined).join('\n\n') || undefined,
 				instructionsOf: id => store.instructions(id),
 			}),
 			...(profile

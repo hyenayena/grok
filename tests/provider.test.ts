@@ -8,13 +8,14 @@ import type {CredentialAccount, Credentials} from '../../../src/api.js';
 import {createGrokProvider, createHub, MAX_OPEN, MAX_WORKING} from '../src/provider.js';
 import {keyHome, resolvePaths, sandboxEvent, sandboxProblem, type SpawnSpec} from '../src/runtime.js';
 import type {ChatProfile, OpenedChat, UiEvent} from '../src/deps/chat.js';
+import type {Phantom} from '../src/deps/phantom.js';
 import {Store} from '../src/store.js';
 import {createGrokCommand} from '../src/commands.js';
 import {FakeAgent, fakeBridge, mcp, noopLog, tick} from './helpers.js';
 
 const KEY = 'xai-' + 'K3y'.repeat(10);
 
-const setup = (opts: {noGrant?: boolean; login?: boolean; key?: boolean; noRules?: boolean; problem?: string; onPrompt?: (agent: FakeAgent) => void; onAgent?: (agent: FakeAgent) => void} = {}) => {
+const setup = (opts: {phantom?: Phantom; noGrant?: boolean; login?: boolean; key?: boolean; noRules?: boolean; problem?: string; onPrompt?: (agent: FakeAgent) => void; onAgent?: (agent: FakeAgent) => void} = {}) => {
 	const root = mkdtempSync(path.join(tmpdir(), 'grok-provider-'));
 	const moduleDir = path.join(root, 'modules', 'grok');
 	mkdirSync(path.join(moduleDir, '.runtime'), {recursive: true});
@@ -51,6 +52,7 @@ const setup = (opts: {noGrant?: boolean; login?: boolean; key?: boolean; noRules
 			credentials,
 			env: {PATH: '/bin', ANTHROPIC_API_KEY: 'sk-ant-secret'},
 			sandboxProblem: async () => opts.problem,
+			phantom: async () => opts.phantom,
 			...(opts.noRules && {rules: async () => undefined}),
 			spawn: spec => {
 				spawns.push(spec);
@@ -574,4 +576,22 @@ test('an ordinary chat may change the instructions and read the skills; an ask, 
 	assert.ok(!(await tools({profile: clan})).includes('skill'));
 	assert.doesNotMatch(rules(), /- notes/);
 	assert.ok(!(await tools({origin: 'assistant', workspace: {write: []}})).includes('edit_instructions'));
+});
+
+test('a chat with the phantom module gets its hooks, its hint and folders that go with it; a module chat and an ask do not', async () => {
+	const notes = {view: async () => undefined, take: async (_f: string, text: string) => ({text, taken: []}), place: async () => []};
+	const {provider, paths, agents, spawns} = setup({login: true, phantom: {notes, mark: '\u{1F47B}', hint: 'PHANTOM HINT'}});
+	const opened = (await provider.open({origin: 'user', fresh: true}, io))!;
+	const env = spawns[0]!.env;
+	assert.ok(existsSync(env['YENA_HOOK_IN']!) && env['YENA_HOOK_OUT']!.startsWith(path.join(paths.dataDir, 'hooks')));
+	assert.match(agents[0]!.received[0]!.params._meta.rules, /PHANTOM HINT/);
+	const config = () => readFileSync(path.join(paths.grokHome, 'config.toml'), 'utf8');
+	assert.match(config(), /\[\[hooks\.PreToolUse\]\]/);
+	assert.ok(existsSync(path.join(paths.grokHome, 'phantom-hook.sh')));
+	await provider.ask!({text: 'q', fresh: true, origin: 'user'}, io);
+	assert.equal(spawns.at(-1)!.env['YENA_HOOK_IN'], undefined);
+	assert.match(config(), /\[\[hooks\.PreToolUse\]\]/, 'the hooks of the open chat stay');
+	opened.close();
+	await opened.flush();
+	assert.equal(existsSync(env['YENA_HOOK_IN']!) || existsSync(env['YENA_HOOK_OUT']!), false);
 });

@@ -59,6 +59,7 @@ const isDir = (p: string): boolean => {
 const uniq = (list: (string | undefined)[]): string[] => [...new Set(list.filter((p): p is string => p !== undefined))].sort();
 
 const toml = (s: string): string => JSON.stringify(s);
+const quote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 const list = (items: string[]): string => `[${items.map(toml).join(', ')}]`;
 
 export function sandboxToml(input: PolicyInput): string {
@@ -86,7 +87,19 @@ const rulesFor = (tool: string, paths: string[]): string[] =>
 export const ALL_TOOLS = '*';
 export const SHELL_TOOL = 'Bash(*)';
 
-export function configToml(input: PolicyInput): string {
+// The hooks of phantom comments: grok runs the script for these tools, with the mark it looks for.
+export type HookConfig = {script: string; mark: string; pre: string[]; post: string[]; shell: string};
+
+function hooksToml({script, mark, pre, post, shell}: HookConfig): string[] {
+	const group = (event: string, tools: string[], marked: boolean): string[] => {
+		const command = `sh ${[script, event, mark].map(quote).join(' ')}${marked ? ' marked' : ''}`;
+		// Longer than the script waits: past this grok goes on as if there were no hook.
+		return [`[[hooks.${event}]]`, `matcher = ${toml(tools.join('|'))}`, `hooks = [{ type = "command", command = ${toml(command)}, timeout = 30 }]`, ''];
+	};
+	return [...group('PreToolUse', pre, true), ...group('PostToolUse', post, false), ...group('PostToolUse', [shell], true)];
+}
+
+export function configToml(input: PolicyInput, hooks?: HookConfig): string {
 	const deny = input.toolsOff
 		? [ALL_TOOLS]
 		: [...rulesFor('Read', input.deny), ...rulesFor('Edit', input.deny), ...rulesFor('Edit', input.readOnly), ...(input.shell === false ? [SHELL_TOOL] : [])];
@@ -114,6 +127,7 @@ export function configToml(input: PolicyInput): string {
 		`deny = ${list(deny)}`,
 		`ask = ${list(ask)}`,
 		'',
+		...(hooks ? hooksToml(hooks) : []),
 	].join('\n');
 }
 

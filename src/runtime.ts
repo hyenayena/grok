@@ -8,7 +8,7 @@ import type {Logger} from '../../../src/api.js';
 import {hubDirFor} from './deps/md.js';
 import {loadProjectAccess, type ProjectAccessReader} from './deps/project.js';
 import type {RulesPolicy} from './deps/rules.js';
-import {bwrapArgs, configToml, isInside, PROFILE, sandboxToml, type PolicyInput} from './policy.js';
+import {bwrapArgs, configToml, isInside, PROFILE, sandboxToml, type HookConfig, type PolicyInput} from './policy.js';
 import type {AgentProcess} from './session.js';
 
 export const MODULE_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -180,9 +180,11 @@ const writePrivate = (file: string, text: string): void => {
 
 // Writes grok's config and sandbox profile into its home; done before every start, so a change of the isolated
 // projects or the rules files reaches the next start.
-export function writeGrokConfig(grokHome: string, input: PolicyInput): void {
+export function writeGrokConfig(grokHome: string, input: PolicyInput, hooks?: Omit<HookConfig, 'script'>): void {
 	ensurePrivateDir(grokHome);
-	writePrivate(path.join(grokHome, 'config.toml'), configToml(input));
+	const script = path.join(grokHome, 'phantom-hook.sh');
+	if (hooks) writePrivate(script, readFileSync(new URL('./phantom-hook.sh', import.meta.url), 'utf8'));
+	writePrivate(path.join(grokHome, 'config.toml'), configToml(input, hooks && {...hooks, script}));
 	writePrivate(path.join(grokHome, 'sandbox.toml'), sandboxToml(input));
 	writePrivate(emptyFile(grokHome), '');
 }

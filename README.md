@@ -7,7 +7,7 @@ Grok Build as a chat provider for yena: id `grok`, label `Grok Build`. It drives
 | Category | `integration` |
 | Commands | `grok` |
 | Depends on | `core` (the console tools' texts), `chat` (the contract and `registerChatProvider`), `md` |
-| Optional, loaded at runtime | `rules` (what the chat may touch), `account` (the `xai-key` kind), `project` |
+| Optional, loaded at runtime | `rules` (what the chat may touch), `account` (the `xai-key` kind), `project`, `phantom` (the model's own notes on code) |
 | Credentials | `xai-key: read` |
 | Not exported | everything (`@**`) |
 | For other modules | `src/public.ts`: `deniedPathsFor` gives grok's home with its login, which the rules module closes to every other chat |
