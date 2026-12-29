@@ -3,10 +3,9 @@ import {mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import type {ChatEvent} from '../src/deps/chat.js';
-import {createImageStore, imaginePrompt} from '../src/images.js';
-import {GrokChatSession} from '../src/session.js';
-import {FakeAgent, noopLog, tick} from './helpers.js';
+import type {ChatEvent} from '../src/deps/testing.js';
+import {dialect} from '../src/dialect.js';
+import {AcpSession, createImageStore, FakeAgent, noopLog, tick} from './helpers.js';
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
 
@@ -17,7 +16,7 @@ function rig() {
 	mkdirSync(session, {recursive: true});
 	const made = path.join(session, '1.jpg');
 	writeFileSync(made, PNG);
-	const store = createImageStore(path.join(root, 'images'), home, () => new Date('2026-12-23T10:11:12Z'));
+	const store = createImageStore({dir: path.join(root, 'images'), from: home, name: 'grok', now: () => new Date('2026-12-23T10:11:12Z')});
 	return {root, home, session, made, store, done: () => rmSync(root, {recursive: true, force: true})};
 }
 
@@ -67,13 +66,13 @@ test('a finished image_gen call gives the chat a file; a failed one or a missing
 			return new Promise(resolve => setTimeout(() => resolve({stopReason: 'end_turn'}), 10));
 		};
 		const events: ChatEvent[] = [];
-		const session = new GrokChatSession({spawn: () => agent.process(), cwd: '/app', auth: 'cached_token', redact: s => s, log: noopLog, images: r.store});
+		const session = new AcpSession({id: 'grok', name: 'Grok', dialect, spawn: () => agent.process(), cwd: '/app', auth: {methodId: 'cached_token'}, redact: s => s, log: noopLog, images: r.store});
 		session.subscribe(e => events.push(e));
 		session.send('/imagine a hyena');
 		for (let i = 0; i < 200 && !events.some(e => e.type === 'turn-end'); i++) await tick(5);
 		const files = events.flatMap(e => (e.type === 'ui' && e.event.kind === 'file' ? [e.event.file] : []));
 		assert.equal(files.length, 1);
-		assert.equal((await session.file(files[0]!.id))?.mediaType, 'image/png');
+		assert.equal((await session.file!(files[0]!.id))?.mediaType, 'image/png');
 		const prompt = agent.received.find(m => m.method === 'session/prompt')!.params.prompt;
 		assert.match(prompt[0].text, /image_gen[\s\S]*Prompt: a hyena$/);
 		assert.ok(events.some(e => e.type === 'sent' && e.text === '/imagine a hyena'));
@@ -84,8 +83,8 @@ test('a finished image_gen call gives the chat a file; a failed one or a missing
 });
 
 test('/imagine needs a prompt; other lines go as they are', () => {
-	assert.equal(imaginePrompt('/imagine'), undefined);
-	assert.equal(imaginePrompt('/imagined x'), undefined);
-	assert.equal(imaginePrompt('draw /imagine x'), undefined);
-	assert.ok(imaginePrompt('/imagine a\nb')!.endsWith('Prompt: a\nb'));
+	assert.equal(dialect.prompt!('/imagine'), undefined);
+	assert.equal(dialect.prompt!('/imagined x'), undefined);
+	assert.equal(dialect.prompt!('draw /imagine x'), undefined);
+	assert.ok(dialect.prompt!('/imagine a\nb')!.endsWith('Prompt: a\nb'));
 });

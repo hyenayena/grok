@@ -69,7 +69,7 @@ export function openHookBox(opts: {requests: string; answers: string; answer: (e
 			answer = await opts.answer(await readEvent(path.join(inbox, `${id}.in`)));
 		} catch (err) {
 			// No answer: the hook gives up in its time, and refuses what it could not have checked.
-			log.warn('hook event not answered', {errClass: err instanceof Error ? err.name : typeof err});
+			log.warn('hook event not answered', {err});
 			return;
 		}
 		if (closed) return;
@@ -90,7 +90,7 @@ export function openHookBox(opts: {requests: string; answers: string; answer: (e
 			taken.add(id);
 			running++;
 			void serve(id)
-				.catch(err => log.warn('hook answer not written', {errClass: err instanceof Error ? err.name : typeof err}))
+				.catch(err => log.warn('hook answer not written', {err}))
 				.finally(() => {
 					running--;
 				});
@@ -107,7 +107,7 @@ export function openHookBox(opts: {requests: string; answers: string; answer: (e
 		looking = true;
 		look()
 			.catch(err => {
-				if (!closed) log.warn('hook folder not read', {errClass: err instanceof Error ? err.name : typeof err});
+				if (!closed) log.warn('hook folder not read', {err});
 			})
 			.finally(() => {
 				looking = false;
@@ -121,9 +121,9 @@ export function openHookBox(opts: {requests: string; answers: string; answer: (e
 	let watcher: FSWatcher | undefined;
 	try {
 		watcher = watch(inbox, {persistent: false}, wake);
-		watcher.on('error', () => undefined);
-	} catch {
-		log.info('hook folder is looked at, not watched');
+		watcher.on('error', err => log.debug('hook folder watch ended', {err}));
+	} catch (err) {
+		log.info('hook folder is looked at, not watched', {err});
 	}
 	const timer = setInterval(wake, watcher ? LOOK_MS : LOOK_ALWAYS_MS);
 	timer.unref();

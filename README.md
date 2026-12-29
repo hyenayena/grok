@@ -6,8 +6,8 @@ Grok Build as a chat provider for yena: id `grok`, label `Grok Build`. It drives
 |---|---|
 | Category | `integration` |
 | Commands | `grok` |
-| Depends on | `core` (the console tools' texts), `chat` (the contract and `registerChatProvider`), `md` |
-| Optional, loaded at runtime | `rules` (what the chat may touch), `account` (the `xai-key` kind), `project`, `phantom` (the model's own notes on code) |
+| Depends on | [`connector`](../connector/README.md) (all that models share), `chat` (the contract) |
+| Optional, loaded at runtime | `rules` (what the chat may touch), `account` (the `xai-key` kind), `phantom` (the model's own notes on code) |
 | Credentials | `xai-key: read` |
 | Not exported | everything (`@**`) |
 | For other modules | `src/public.ts`: `deniedPathsFor` gives grok's home with its login, which the rules module closes to every other chat |
@@ -38,14 +38,14 @@ Then `chat new --provider grok`, or make Grok Build the default provider in the 
 | `grok status` | safe | Shows the state |
 | `grok model [<model> \| default]` | confirm | The model of new and open chats, or `default` for new ones |
 
-`chat ask`, `chat resume`, `chat sessions` and `chat stop` work as for Claude.
+`chat ask`, `chat resume`, `chat sessions` and `chat stop` work as for every model.
 
 ## Credentials and origin
 
 | Origin | Runs on |
 |---|---|
 | The user, the assistant | The login; without one, the API key |
-| Unattended runs, module sessions, any unknown origin | An API key only (`admit` refuses without one), the same rule as claude |
+| Unattended runs, module sessions, any unknown origin | An API key only (`admit` refuses without one) |
 
 **A login xAI no longer accepts.** Grok names the saved login at its start only while xAI accepts it. When it does not, the chat does not open and says to run `grok login`; asked to sign in all the same, grok would wait for a browser that nobody sees. Every other request of a start has 90 seconds; then grok is stopped and the chat says what it did not answer.
 
@@ -55,9 +55,9 @@ Then `chat new --provider grok`, or make Grok Build the default provider in the 
 
 ## Install
 
-`bin/install` downloads the official binary for the platform from `https://x.ai/cli/grok-<version>-<os>-<arch>` into `.runtime/grok` (the latest stable version, or `GROK_VERSION`), checks that it runs and writes `.runtime/version`.
+`bin/install` installs the version named in `runtime/package-lock.json`: xAI's binary, from the package of the platform (`@xai-official/grok-<os>-<arch>`), checked by npm against the SHA-512 in that file. No script of the package runs. The binary lands in `.runtime/grok` and its version in `.runtime/version`, after it has run once.
 
-The Linux builds need glibc 2.28+: on the Alpine image they run only with `gcompat` (or a glibc layer). Until then the install fails with that message.
+A newer version: change it in `runtime/package.json`, run `npm install --prefix runtime --package-lock-only`, then the tests, and commit both files. Nothing updates it by itself.
 
 ## Development
 

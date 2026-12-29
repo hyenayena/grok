@@ -1,0 +1,11 @@
+{
+	"name": "grok-runtime",
+	"private": true,
+	"description": "The Grok Build that bin/install puts in .runtime/: this version, with the hashes in package-lock.json. xAI's packages of the binary itself, without its launcher",
+	"optionalDependencies": {
+		"@xai-official/grok-darwin-arm64": "1.0.122",
+		"@xai-official/grok-darwin-x64": "1.0.122",
+		"@xai-official/grok-linux-arm64": "1.0.122",
+		"@xai-official/grok-linux-x64": "1.0.122"
+	}
+}

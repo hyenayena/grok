@@ -1,4 +1,5 @@
 .runtime/
+.runtime.new/
 node_modules/
 
 # Claude Code's Bash sandbox shows these as placeholders in the folder it runs from

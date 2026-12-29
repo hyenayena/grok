@@ -2,17 +2,19 @@ import assert from 'node:assert/strict';
 import {statSync} from 'node:fs';
 import path from 'node:path';
 import {after, test} from 'node:test';
-import {bwrapArgs, configToml, literal, sandboxToml} from '../src/policy.js';
-import {gatherPolicy, resolvePaths} from '../src/runtime.js';
-import {loadRulesKit, loadRulesPolicy, type PathPolicy, type PolicyRequest, type Verdict} from '../src/deps/rules.js';
-import {noopLog} from './helpers.js';
+import {literal} from '../src/deps/connector.js';
+import {bwrapArgs, configToml, sandboxToml} from '../src/policy.js';
+import {createGrok} from '../src/adapter.js';
+import {modelPaths, type PathPolicy, type PolicyRequest, type Verdict} from '../src/deps/testing.js';
+import {gatherPolicy, loadRulesKit, loadRulesPolicy, noopLog} from './helpers.js';
 
 const {checkConformance, conformanceFixture} = await loadRulesKit();
 const fx = conformanceFixture('grok');
 after(fx.remove);
 
 const projects = {dataDir: '', read: () => fx.request.projects!.read(), readSync: () => undefined};
-const paths = () => ({...resolvePaths(fx.request.dataDir), projectDir: fx.request.projectDir});
+const base = {...modelPaths(fx.request.dataDir, '/app/modules/grok'), projectDir: fx.request.projectDir};
+const {adapter, paths} = createGrok({paths: base, log: noopLog, env: {}});
 
 // A TOML list as yena writes it (JSON strings), after `key = `.
 const listOf = (text: string, key: string): string[] => {
@@ -52,15 +54,15 @@ const spied = async () => {
 
 test('the permission rules grok is given are at least as strict as the rules module\'s', async () => {
 	const {spy, seen} = await spied();
-	const input = await gatherPolicy({paths: paths(), log: noopLog, projects, rules: spy});
+	const input = await gatherPolicy(adapter, {kind: 'chat', log: noopLog, projects, rules: spy});
 	assert.ok(seen.policy);
 	assert.deepEqual(await checkConformance(seen.policy, judgeOf(configToml(input))), []);
-	assert.deepEqual(seen.req?.ownDenied, [paths().stateFile]);
+	assert.deepEqual(seen.req?.ownDenied, [paths.stateFile]);
 });
 
 test('the sandbox profile denies every existing denied path and keeps read-only ones read-only', async () => {
 	const {spy, seen} = await spied();
-	const input = await gatherPolicy({paths: paths(), log: noopLog, projects, rules: spy});
+	const input = await gatherPolicy(adapter, {kind: 'chat', log: noopLog, projects, rules: spy});
 	const profile = sandboxToml(input);
 	const deny = listOf(profile, 'deny');
 	const readOnly = listOf(profile, 'read_only');
@@ -79,12 +81,12 @@ test('the sandbox profile denies every existing denied path and keeps read-only 
 
 test('a read-only chat writes nothing, whatever the rules allow', async () => {
 	const {spy} = await spied();
-	const input = await gatherPolicy({paths: paths(), log: noopLog, projects, rules: spy}, {readOnly: true});
+	const input = await gatherPolicy({...adapter, own: {asksReadOnly: true}}, {kind: 'ask', log: noopLog, projects, rules: spy});
 	assert.deepEqual(listOf(sandboxToml(input), 'read_write'), []);
 });
 
 test('without the rules module every tool is refused', async () => {
-	const input = await gatherPolicy({paths: paths(), log: noopLog, projects});
+	const input = await gatherPolicy(adapter, {kind: 'chat', log: noopLog, projects});
 	assert.equal(input.toolsOff, true);
 	const config = configToml(input);
 	assert.deepEqual(listOf(config, 'deny'), ['*']);
