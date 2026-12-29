@@ -5,12 +5,11 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import type {CredentialAccount, Credentials} from '../../../src/api.js';
-import {createGrokProvider, createHub, MAX_OPEN, MAX_WORKING} from '../src/provider.js';
-import {keyHome, resolvePaths, sandboxEvent, sandboxProblem, type SpawnSpec} from '../src/runtime.js';
-import type {ChatProfile, ChatSession, OpenedChat, UiEvent} from '../src/deps/chat.js';
+import {createGrok} from '../src/adapter.js';
+import {keyHome, grokPaths, sandboxEvent, sandboxProblem, type SpawnSpec} from '../src/runtime.js';
+import {createHub, createModelCommand, createModelProvider, MAX_OPEN, MAX_WORKING, modelPaths, Store, type ChatProfile, type ChatSession, type OpenedChat, type UiEvent} from '../src/deps/testing.js';
 import type {Phantom} from '../src/deps/phantom.js';
-import {Store} from '../src/store.js';
-import {createGrokCommand} from '../src/commands.js';
+import {grokCommand} from '../src/commands.js';
 import {FakeAgent, fakeBridge, mcp, noopLog, tick} from './helpers.js';
 
 const KEY = 'xai-' + 'K3y'.repeat(10);
@@ -22,7 +21,7 @@ const setup = (opts: {phantom?: Phantom; noGrant?: boolean; login?: boolean; key
 	writeFileSync(path.join(moduleDir, '.runtime', 'grok'), '');
 	const dataDir = path.join(root, 'data', 'grok');
 	mkdirSync(dataDir, {recursive: true});
-	const paths = resolvePaths(dataDir, moduleDir);
+	const paths = grokPaths(modelPaths(dataDir, moduleDir));
 	if (opts.login) {
 		mkdirSync(paths.grokHome, {recursive: true});
 		writeFileSync(path.join(paths.grokHome, 'auth.json'), JSON.stringify({session: 'x'}));
@@ -44,16 +43,12 @@ const setup = (opts: {phantom?: Phantom; noGrant?: boolean; login?: boolean; key
 	const agents: FakeAgent[] = [];
 	const spawns: SpawnSpec[] = [];
 	const hub = createHub();
-	const provider = createGrokProvider(
+	const env = {paths, store, log: noopLog, credentials, env: {PATH: '/bin', ANTHROPIC_API_KEY: 'sk-ant-secret'}};
+	const made = createGrok(
+		env,
 		{
-			paths,
-			store,
-			log: noopLog,
-			credentials,
-			env: {PATH: '/bin', ANTHROPIC_API_KEY: 'sk-ant-secret'},
 			sandboxProblem: async () => opts.problem,
 			phantom: async () => opts.phantom,
-			...(opts.noRules && {rules: async () => undefined}),
 			spawn: spec => {
 				spawns.push(spec);
 				const agent = new FakeAgent(`sess-${agents.length + 1}`);
@@ -68,9 +63,10 @@ const setup = (opts: {phantom?: Phantom; noGrant?: boolean; login?: boolean; key
 				return agent.process();
 			},
 		},
-		hub,
 	);
-	return {provider, paths, store, agents, spawns, hub};
+	const provider = createModelProvider(made.adapter, {store, log: noopLog, ...(opts.noRules && {rules: async () => undefined})}, hub);
+	const command = createModelCommand(made.adapter, {store, hub, log: noopLog}, grokCommand({...env, busy: () => false}, made));
+	return {provider, command, paths, store, agents, spawns, hub};
 };
 
 const say = (session: ChatSession, text: string): Promise<void> =>
@@ -274,8 +270,7 @@ test('an ask runs beside the chats, but not in a chat that is open', async () =>
 });
 
 test('a new model reaches the open chats', async () => {
-	const {provider, agents, store, paths, hub} = setup({login: true});
-	const command = createGrokCommand({paths, store, log: noopLog, env: {}, hub});
+	const {provider, agents, command} = setup({login: true});
 	const lines: string[] = [];
 	const ctx = {print: (t: string) => void lines.push(t)} as unknown as Parameters<typeof command.run>[1];
 	const a = (await provider.open({origin: 'user', fresh: true}, io))!;

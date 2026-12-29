@@ -1,5 +1,6 @@
-import {existsSync, lstatSync, statSync} from 'node:fs';
+import {statSync} from 'node:fs';
 import path from 'node:path';
+import {literal, uniq, type ChatPolicy} from './deps/connector.js';
 
 // What grok may touch, written into its own config before every start. The kernel sandbox (Landlock and bwrap, a
 // custom profile that refuses to start when it cannot apply) is the boundary; the permission rules ask or refuse
@@ -11,42 +12,10 @@ export const ASK_PROFILE = 'yena-ask';
 // Where the sandbox cannot hold: grok 1.0 would not start with a profile, and the shell is off.
 export const NO_SANDBOX = 'off';
 
-export type PolicyInput = {
-	// Folders grok may write: the isolated projects, their docs and stages.
-	writable: string[];
-	// Readable but never writable, even inside a writable folder: rules files, deny-write paths.
-	readOnly: string[];
-	// Never readable: secrets of other modules, deny-read paths.
-	deny: string[];
-	askRead: string[];
-	askWrite: string[];
-	readOnlyChat?: boolean;
+export type PolicyInput = ChatPolicy & {
 	// The shell tool: off when grok's sandbox cannot start here.
 	shell?: boolean;
-	// No rules module: every tool is refused.
-	toolsOff?: boolean;
 };
-
-const GLOB = /[*?[\]]/;
-
-const exists = (p: string): boolean => {
-	try {
-		lstatSync(p);
-		return true;
-	} catch {
-		return false;
-	}
-};
-
-// A literal path for the sandbox: absolute, normal, no glob characters (grok reads those as globs), existing
-// (grok refuses to start on a deny it cannot bind). A path with glob characters is covered by its nearest clean parent.
-export function literal(p: string): string | undefined {
-	if (!path.isAbsolute(p) || p.includes('\0') || p.includes('\n')) return undefined;
-	let q = path.normalize(p);
-	while (GLOB.test(q) && q !== '/') q = path.dirname(q);
-	if (q === '/' || !exists(q)) return undefined;
-	return q;
-}
 
 const isDir = (p: string): boolean => {
 	try {
@@ -55,8 +24,6 @@ const isDir = (p: string): boolean => {
 		return false;
 	}
 };
-
-const uniq = (list: (string | undefined)[]): string[] => [...new Set(list.filter((p): p is string => p !== undefined))].sort();
 
 const toml = (s: string): string => JSON.stringify(s);
 const quote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
@@ -87,6 +54,9 @@ const rulesFor = (tool: string, paths: string[]): string[] =>
 export const ALL_TOOLS = '*';
 export const SHELL_TOOL = 'Bash(*)';
 
+// How the rules name the tools of each kind.
+const KINDS = {read: ['Read(*)', 'Grep(*)'], write: ['Edit(*)'], bash: [SHELL_TOOL], web: ['WebFetch(*)', 'WebSearch(*)']} as const;
+
 // The hooks of phantom comments: grok runs the script for these tools, with the mark it looks for.
 export type HookConfig = {script: string; mark: string; pre: string[]; post: string[]; shell: string};
 
@@ -102,7 +72,7 @@ function hooksToml({script, mark, pre, post, shell}: HookConfig): string[] {
 export function configToml(input: PolicyInput, hooks?: HookConfig): string {
 	const deny = input.toolsOff
 		? [ALL_TOOLS]
-		: [...rulesFor('Read', input.deny), ...rulesFor('Edit', input.deny), ...rulesFor('Edit', input.readOnly), ...(input.shell === false ? [SHELL_TOOL] : [])];
+		: [...rulesFor('Read', input.deny), ...rulesFor('Edit', input.deny), ...rulesFor('Edit', input.readOnly), ...(input.shell === false ? [SHELL_TOOL] : []), ...(input.without ?? []).flatMap(k => KINDS[k])];
 	const ask = input.toolsOff ? [] : [...rulesFor('Read', input.askRead), ...rulesFor('Edit', input.askWrite)];
 	return [
 		'# Written by yena before every start of grok; changes here are lost.',
@@ -144,27 +114,3 @@ export function bwrapArgs(input: Pick<PolicyInput, 'deny' | 'readOnly'>, empty: 
 	}
 	return args;
 }
-
-export const isInside = (p: string, dirs: readonly string[]): boolean => {
-	const n = path.normalize(p);
-	return dirs.some(d => n === d || n.startsWith(d.endsWith('/') ? d : `${d}/`));
-};
-
-const cleanParent = (p: string): string => {
-	let q = path.normalize(p);
-	while (GLOB.test(q) && q !== '/') q = path.dirname(q);
-	return q;
-};
-
-// Whether a rules file keeps this action for the user, so that auto mode has no say. A command or another tool is
-// matched by its text, by the last part of the path too: one question too many is better than one too few.
-export const userDecides = (input: Pick<PolicyInput, 'askRead' | 'askWrite'>, cwd: string) => (r: {toolName: string; path?: string; input: Record<string, unknown>}): boolean => {
-	const asked = [...input.askRead, ...input.askWrite].map(cleanParent);
-	if (asked.length === 0) return false;
-	if (r.path !== undefined && isInside(path.resolve(cwd, r.path), asked)) return true;
-	if (r.toolName === 'Edit' || r.toolName === 'Write') return false;
-	const text = JSON.stringify(r.input);
-	return asked.some(p => p === '/' || text.includes(path.basename(p)));
-};
-
-export const presentDirs = (dirs: readonly string[]): string[] => dirs.filter(d => existsSync(d));

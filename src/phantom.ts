@@ -2,10 +2,9 @@ import {realpathSync} from 'node:fs';
 import {open} from 'node:fs/promises';
 import path from 'node:path';
 import type {Logger} from '../../../src/api.js';
+import {isInside, isRecord, str} from './deps/connector.js';
 import type {Phantom, Taken} from './deps/phantom.js';
 import type {Answer} from './hookbox.js';
-import {isRecord, str} from './map.js';
-import {isInside} from './policy.js';
 
 // Phantom comments (the phantom module) in grok's file tools, through its hooks: a read shows them, an edit has them
 // taken out of its input before grok asks or writes, and they are saved once the file was written. An answer never
@@ -95,6 +94,7 @@ export function weave(content: string, raw: string, shown: string): string | und
 }
 
 async function readText(file: string): Promise<string | undefined> {
+	// quiet: a file that is not there has no notes
 	const handle = await open(file, 'r').catch(() => undefined);
 	if (!handle) return undefined;
 	try {

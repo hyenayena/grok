@@ -3,8 +3,7 @@ import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import {bwrapArgs, configToml, isInside, literal, sandboxToml, userDecides, type PolicyInput} from '../src/policy.js';
-import {editableIn} from '../src/runtime.js';
+import {bwrapArgs, configToml, sandboxToml, type PolicyInput} from '../src/policy.js';
 
 const dir = () => mkdtempSync(path.join(tmpdir(), 'grok-policy-'));
 
@@ -58,15 +57,6 @@ test('the config names the profile, a core environment and the permission rules'
 	assert.ok(toml.includes('ask = ["Read(/w/notes)", "Read(/w/notes/**)"]'), 'a path with parentheses is left to the sandbox');
 });
 
-test('literal and isInside', () => {
-	assert.equal(literal('/'), undefined);
-	assert.equal(literal('/nope/nowhere'), undefined);
-	assert.equal(literal('/tmp/../tmp'), '/tmp');
-	assert.equal(isInside('/w/p/a.ts', ['/w/p']), true);
-	assert.equal(isInside('/w/pp/a.ts', ['/w/p']), false);
-	assert.equal(isInside('/w/p/../q/a.ts', ['/w/p']), false);
-});
-
 test('the mounts mask what is denied: a folder is empty, a file too, a missing path is left out', () => {
 	const root = dir();
 	mkdirSync(path.join(root, 'secret'));
@@ -79,15 +69,9 @@ test('the mounts mask what is denied: a folder is empty, a file too, a missing p
 	assert.ok(!line.includes('gone'));
 });
 
-test('a path a rules file asks about is left to the user in every mode', () => {
-	const asks = userDecides({askRead: ['/app/secret.txt'], askWrite: ['/app/deploy']}, '/app');
-	assert.equal(asks({toolName: 'Edit', path: '/app/deploy/x.sh', input: {}}), true);
-	assert.equal(asks({toolName: 'Edit', path: 'deploy/x.sh', input: {}}), true);
-	assert.equal(asks({toolName: 'Edit', path: '/app/src/x.ts', input: {}}), false);
-	assert.equal(asks({toolName: 'Bash', input: {command: 'cat ./secret.txt'}}), true);
-	assert.equal(asks({toolName: 'Bash', input: {command: 'ls'}}), false);
-	const editable = editableIn(['/app'], ['/app/deploy']);
-	assert.equal(editable('/app/src/x.ts'), true);
-	assert.equal(editable('/app/deploy/x.sh'), false);
-	assert.equal(editable('/etc/passwd'), false);
+test('tools a chat was not given are denied by kind', () => {
+	const toml = configToml(input('/', {without: ['write', 'bash', 'web']}));
+	for (const rule of ['Edit(*)', 'Bash(*)', 'WebFetch(*)', 'WebSearch(*)']) assert.ok(toml.includes(JSON.stringify(rule)), rule);
+	assert.ok(!toml.includes('Read(*)'));
+	assert.ok(!configToml(input('/')).includes('(*)'));
 });
