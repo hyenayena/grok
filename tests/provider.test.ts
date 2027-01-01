@@ -527,7 +527,9 @@ test('a chat opened again is told once of a changed YENA.md, and its copy knows 
 	store.fork('sess-1', 'copy', store.prompts('sess-1')[1]!.uuid);
 	assert.notEqual(store.instructions('copy'), store.instructions('sess-1'), 'a copy cut before the change has the old text');
 	unlinkSync(path.join(paths.hubDir, 'YENA.md'));
-	assert.match((await ask({resume: 'sess-1'}, 'f'))[0]!, /taken away[^|]*\|f$/);
+	const without = (await ask({resume: 'sess-1'}, 'f'))[0]!;
+	assert.match(without, /^These instructions replace the ones given before[^|]*Keep a plan for work of 3 steps or more[^|]*\|f$/, 'only what yena itself says is left');
+	assert.doesNotMatch(without, /TWO/);
 	assert.deepEqual(store.history('sess-1').filter(m => m.role === 'user').map(m => m.text), ['a', 'b', '/compact', 'c', 'd', 'e', 'f']);
 });
 

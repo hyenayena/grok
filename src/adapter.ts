@@ -4,6 +4,7 @@ import {
 	createKeys,
 	ensurePrivateDir,
 	NoGrant,
+	PLAN_RULE,
 	runtimeVersion,
 	SKILL_TOOL,
 	TABLE_SERVER,
@@ -50,6 +51,8 @@ export const skillRules = (skills: Skills | undefined): string | undefined => {
 	const list = skills?.list();
 	return list && `Yena's skills: instructions for particular tasks. When a task fits one, first read it with yena's tool ${SKILL_TOOL}, then follow it: call use_tool with tool_name "<yena's server>__${SKILL_TOOL}" and tool_input {"name": "<skill>"}, no search_tool needed. They are shared by all of yena's assistants; there is no file to look for.\n\n${list}`;
 };
+
+export const PLAN_HINT = `The user sees the list your to-do tool keeps. ${PLAN_RULE}`;
 
 /** Tests replace grok, the start of it that shows whether its sandbox holds, and the phantom module. */
 export type Seams = {
@@ -168,7 +171,7 @@ export function createGrok({paths: base, log, env, credentials}: Omit<ModelEnv, 
 				}),
 				...(profile && {meta: agentMeta(tableSystem(profile.appendSystemPrompt), 'mcp')}),
 				...(profile?.loadInstructions !== false && {
-					instructions: () => [plan.instructions(), skillRules(skills), phantom?.hint].filter(t => t !== undefined).join('\n\n') || undefined,
+					instructions: () => [kind === 'chat' && !toolsOff ? PLAN_HINT : undefined, plan.instructions(), skillRules(skills), phantom?.hint].filter(t => t !== undefined).join('\n\n') || undefined,
 				}),
 				...(sweep && {
 					toolText: (text: string) => {
