@@ -4,6 +4,7 @@ import {
 	createKeys,
 	ensurePrivateDir,
 	NoGrant,
+	PLAN_RULE,
 	runtimeVersion,
 	SKILL_TOOL,
 	TABLE_SERVER,
@@ -22,12 +23,12 @@ import {ASK_PROFILE, bwrapArgs, NO_SANDBOX, PROFILE, sandboxToml, type PolicyInp
 import {
 	agentMeta,
 	buildEnv,
-	emptyFile,
 	forgetAsides,
 	grokPaths,
 	isInstalled,
 	keyHome,
 	loginPresent,
+	mountsFor,
 	sandboxProblem,
 	spawnAgent,
 	tmpRoot,
@@ -50,6 +51,8 @@ export const skillRules = (skills: Skills | undefined): string | undefined => {
 	const list = skills?.list();
 	return list && `Yena's skills: instructions for particular tasks. When a task fits one, first read it with yena's tool ${SKILL_TOOL}, then follow it: call use_tool with tool_name "<yena's server>__${SKILL_TOOL}" and tool_input {"name": "<skill>"}, no search_tool needed. They are shared by all of yena's assistants; there is no file to look for.\n\n${list}`;
 };
+
+export const PLAN_HINT = `${PLAN_RULE} Keep it with todo_write, whose list the user watches. When the user asks for 3 things or more, or you will change 2 files or more, call todo_write before any other tool, even when the work looks easy.`;
 
 /** Tests replace grok, the start of it that shows whether its sandbox holds, and the phantom module. */
 export type Seams = {
@@ -150,7 +153,7 @@ export function createGrok({paths: base, log, env, credentials}: Omit<ModelEnv, 
 			const own = buildEnv(env, home, grokHome, {...(apiKey !== undefined && {apiKey}), profile: problem !== undefined ? NO_SANDBOX : kind === 'chat' ? PROFILE : ASK_PROFILE});
 			// Without tools there is nothing to mask.
 			const mounted = process.platform === 'linux' && problem === undefined && !toolsOff;
-			const mounts = mounted && {mounts: bwrapArgs(policy, emptyFile(grokHome))};
+			const mounts = mounted && mountsFor(policy, grokHome, paths.binary);
 			const sweep = mounted && grokHome === paths.grokHome ? await sweeperFor(grokHome, notice) : undefined;
 			const box = phantom && openHooks(phantom, policy);
 			const start = (spec: Omit<SpawnSpec, 'binary' | 'mounts' | 'model'>, model: string | undefined): AgentProcess => {
@@ -168,7 +171,7 @@ export function createGrok({paths: base, log, env, credentials}: Omit<ModelEnv, 
 				}),
 				...(profile && {meta: agentMeta(tableSystem(profile.appendSystemPrompt), 'mcp')}),
 				...(profile?.loadInstructions !== false && {
-					instructions: () => [plan.instructions(), skillRules(skills), phantom?.hint].filter(t => t !== undefined).join('\n\n') || undefined,
+					instructions: () => [kind === 'chat' && !toolsOff ? PLAN_HINT : undefined, plan.instructions(), skillRules(skills), phantom?.hint].filter(t => t !== undefined).join('\n\n') || undefined,
 				}),
 				...(sweep && {
 					toolText: (text: string) => {

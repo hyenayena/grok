@@ -29,8 +29,15 @@ const toml = (s: string): string => JSON.stringify(s);
 const quote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 const list = (items: string[]): string => `[${items.map(toml).join(', ')}]`;
 
+// What lies in a denied folder is shut with it, and nothing can be mounted there any more.
+const outermost = (paths: readonly string[]): string[] => {
+	const all = uniq(paths.map(literal));
+	const dirs = all.filter(isDir);
+	return all.filter(p => !dirs.some(d => p.startsWith(`${d}/`)));
+};
+
 export function sandboxToml(input: PolicyInput): string {
-	const deny = uniq(input.deny.map(literal));
+	const deny = outermost(input.deny);
 	// Grok gives up its whole sandbox over a file in these two lists; read-only files are left to the mounts (bwrapArgs).
 	const readOnly = uniq(input.readOnly.map(literal)).filter(isDir);
 	const writable = input.readOnlyChat ? [] : uniq(input.writable.map(literal)).filter(p => isDir(p) && !deny.some(d => p === d || p.startsWith(`${d}/`)));
@@ -105,10 +112,13 @@ export function configToml(input: PolicyInput, hooks?: HookConfig): string {
 // service), fails and leaves grok running with no sandbox at all: here that name is /dev/null. Landlock also cannot take
 // anything back inside a folder it opened, so read-only paths are mounted so and denied ones are masked: an empty
 // folder, an empty file (`empty`; not /dev/null, for grok shuts every name of a file it denies, and that is /dev/tty here).
-export function bwrapArgs(input: Pick<PolicyInput, 'deny' | 'readOnly'>, empty: string): string[] {
+// `program`: grok is shown under this name too, for its own folder may be denied (yena installs its modules in the data
+// root, which is closed to every chat). It starts itself once more inside its sandbox, which shuts the folder again.
+export function bwrapArgs(input: Pick<PolicyInput, 'deny' | 'readOnly'>, empty: string, program?: {from: string; to: string}): string[] {
 	const args = ['--dev-bind', '/', '/', '--dev-bind', '/dev/null', '/dev/tty', '--die-with-parent'];
+	if (program) args.push('--ro-bind', program.from, program.to);
 	for (const r of uniq(input.readOnly.map(literal))) args.push('--ro-bind', r, r);
-	for (const d of uniq(input.deny.map(literal))) {
+	for (const d of outermost(input.deny)) {
 		if (isDir(d)) args.push('--tmpfs', d, '--remount-ro', d);
 		else args.push('--ro-bind', empty, d);
 	}
