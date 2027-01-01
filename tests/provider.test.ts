@@ -604,3 +604,22 @@ test('a chat with the phantom module gets its hooks, its hint and folders that g
 	await opened.flush();
 	assert.equal(existsSync(env['YENA_HOOK_IN']!) || existsSync(env['YENA_HOOK_OUT']!), false);
 });
+
+test('a subchat sees only what was opened to it: the rest of the projects and the hub is closed in its sandbox', async () => {
+	const {provider, paths} = setup({key: true, login: true});
+	const data = path.dirname(paths.dataDir);
+	const workplace = path.join(path.dirname(data), 'workplace');
+	const [app, shop, guides, skills] = [path.join(workplace, 'app'), path.join(workplace, 'shop'), path.join(paths.hubDir, 'guides'), path.join(paths.hubDir, 'skills')];
+	for (const d of [app, shop, guides, skills, path.join(data, 'project')]) mkdirSync(d, {recursive: true});
+	writeFileSync(path.join(data, 'project', 'state.json'), JSON.stringify({v: 1, workplace, stage: path.join(path.dirname(data), 'stage'), session: {isolated: ['app'], stages: []}}));
+	const closed = async (read?: string[]): Promise<boolean[]> => {
+		const opened = (await provider.open({origin: 'assistant', fresh: true, workspace: {write: [], ...(read && {read})}}, io))!;
+		const text = readFileSync(path.join(paths.grokHome, 'sandbox.toml'), 'utf8').replaceAll('\\', '');
+		opened.close();
+		await opened.flush();
+		return [app, shop, guides, skills].map(d => text.includes(d));
+	};
+	assert.deepEqual(await closed(), [false, false, false, false]);
+	assert.deepEqual(await closed([app]), [false, true, true, false]);
+	assert.deepEqual(await closed([shop, guides]), [true, false, false, false]);
+});
