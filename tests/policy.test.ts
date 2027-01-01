@@ -69,6 +69,31 @@ test('the mounts mask what is denied: a folder is empty, a file too, a missing p
 	assert.ok(!line.includes('gone'));
 });
 
+test('grok is shown under another name too, so the folder it is installed in stays masked', () => {
+	const root = dir();
+	const modules = path.join(root, 'modules');
+	const from = path.join(modules, 'grok');
+	mkdirSync(modules);
+	writeFileSync(from, '');
+	const line = bwrapArgs({deny: [modules], readOnly: []}, '/empty', {from, to: '/home/grok-program'}).join(' ');
+	const shown = line.indexOf(`--ro-bind ${from} /home/grok-program`);
+	assert.ok(shown > 0 && shown < line.indexOf(`--tmpfs ${modules} --remount-ro ${modules}`), 'taken from its folder before that is masked');
+});
+
+test('what lies in a denied folder is not mounted or listed again, and its rules stay', () => {
+	const root = dir();
+	const modules = path.join(root, 'modules');
+	const inner = path.join(modules, 'core');
+	mkdirSync(inner, {recursive: true});
+	mkdirSync(`${modules}-old`);
+	const denied = input('/', {deny: [inner, modules, `${modules}-old`]});
+	const line = bwrapArgs(denied, '/empty').join(' ');
+	assert.ok(line.includes(`--tmpfs ${modules} `) && line.includes(`--tmpfs ${modules}-old `));
+	assert.ok(!line.includes(inner));
+	assert.ok(sandboxToml(denied).includes(`deny = ${JSON.stringify([modules, `${modules}-old`]).replace(',', ', ')}`));
+	assert.ok(configToml(denied).includes(`"Read(${inner})"`));
+});
+
 test('tools a chat was not given are denied by kind', () => {
 	const toml = configToml(input('/', {without: ['write', 'bash', 'web']}));
 	for (const rule of ['Edit(*)', 'Bash(*)', 'WebFetch(*)', 'WebSearch(*)']) assert.ok(toml.includes(JSON.stringify(rule)), rule);

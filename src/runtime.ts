@@ -88,10 +88,21 @@ export function writeGrokConfig(grokHome: string, input: PolicyInput, hooks?: Om
 	writeFileAtomicSync(path.join(grokHome, 'config.toml'), configToml(input, hooks && {...hooks, script}));
 	writeFileAtomicSync(path.join(grokHome, 'sandbox.toml'), sandboxToml(input));
 	writeFileAtomicSync(emptyFile(grokHome), '');
+	// Other chats may run from it: a mount stays on the file it was made on, so it is not written anew.
+	if (!existsSync(programFile(grokHome))) writeFileAtomicSync(programFile(grokHome), '');
 }
 
 // What stands in for a denied file inside grok's mounts.
 export const emptyFile = (grokHome: string): string => path.join(grokHome, 'empty');
+
+// Where grok's program is mounted inside its mounts; outside of them the file is empty.
+export const programFile = (grokHome: string): string => path.join(grokHome, 'grok-program');
+
+/** The mounts of a start and the name grok has inside them. */
+export const mountsFor = (input: PolicyInput, grokHome: string, binary: string): Required<Pick<SpawnSpec, 'mounts' | 'binary'>> => {
+	const program = programFile(grokHome);
+	return {binary: program, mounts: bwrapArgs(input, emptyFile(grokHome), {from: binary, to: program})};
+};
 
 // Grok keeps every conversation under the folder it ran in.
 export function forgetAsides(paths: Paths): void {
@@ -130,7 +141,7 @@ export async function sandboxProblem(binary: string, base: NodeJS.ProcessEnv, in
 	try {
 		writeGrokConfig(home.grokHome, input);
 		const env = buildEnv(base, home.home, home.grokHome, {profile: PROFILE});
-		const proc = spawnAgent({binary, cwd: home.home, env, ...(process.platform === 'linux' && {mounts: bwrapArgs(input, emptyFile(home.grokHome))})});
+		const proc = spawnAgent({binary, cwd: home.home, env, ...(process.platform === 'linux' && mountsFor(input, home.grokHome, binary))});
 		let stderr = '';
 		const failed = await new Promise<string | undefined>(resolve => {
 			const timer = setTimeout(() => {
@@ -154,7 +165,7 @@ export async function sandboxProblem(binary: string, base: NodeJS.ProcessEnv, in
 		if (failed !== undefined) return failed;
 		// Grok 1.0 keeps the log with the sessions, older ones in the home itself.
 		const log = ['sessions', ''].map(d => path.join(home.grokHome, d, 'sandbox-events.jsonl')).find(f => existsSync(f));
-		return log ? sandboxEvent(readFileSync(log, 'utf8')) : (/^error: (.+)$/m.exec(stderr)?.[1]?.slice(0, 200) ?? 'Grok did not apply its profile');
+		return log ? sandboxEvent(readFileSync(log, 'utf8')) : (/^(?:error|bwrap): (.+)$/m.exec(stderr)?.[1]?.slice(0, 200) ?? 'Grok did not apply its profile');
 	} catch {
 		return process.platform === 'linux' ? 'bubblewrap or Grok did not start' : 'Grok did not start';
 	} finally {
